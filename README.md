@@ -17,6 +17,7 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **Files panel** with folders, file badges, new file / folder, rename, delete, and drag-and-drop to open.
 - **Git built in**: branch in the top bar, changed files colored in the file tree, added/changed/deleted line markers in the editor, and a Git panel to stage, unstage, discard, commit, pull and push (`Ctrl+Shift+G`). It runs your own `git`, so SSH keys and credentials just work.
 - **Tabs** with unsaved-change dots, middle-click to close, drag to reorder.
+- **Split editors**: open panes side by side or stacked (`Ctrl+\`, the split buttons, or a tab's menu), show the same file in two panes with separate cursors and scroll, and drag tabs between panes. Drop a tab on the edge of a pane to split it there; drag the gap between panes to resize.
 - **Find in files** in the background (respects `.gitignore`), with match case, whole word, regex, include filters, and Replace All.
 - **Quick open** (`Ctrl+P`) with fuzzy matching, **command palette** (`Ctrl+Shift+P`), **go to line** (`Ctrl+G`).
 - **Editing helpers**: auto-indent, Tab / Shift+Tab block indent, toggle comment for each language, move / duplicate / delete lines, find in file.
@@ -62,6 +63,9 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 | Delete line | Ctrl/Cmd+Shift+K |
 | Toggle sidebar | Ctrl/Cmd+B |
 | Zoom in / out | Ctrl/Cmd+= / Ctrl/Cmd+- |
+| Split editor right | Ctrl/Cmd+\\ |
+| Focus pane 1 / 2 / 3 | Ctrl/Cmd+1 / 2 / 3 |
+| Move tab to next / previous pane | Ctrl/Cmd+Alt+Right / Left |
 
 ## Code layout
 
@@ -70,6 +74,7 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 - `src/workspace.rs` — folder listing, file index, background find-in-files
 - `src/edit_ops.rs` — text operations (indent, comment, move lines), with unit tests
 - `src/icons.rs` — vector icons
+- `src/split.rs` — split editor layout (groups, panes, moving tabs), with unit tests
 
 ## Roadmap
 

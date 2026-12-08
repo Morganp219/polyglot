@@ -27,6 +27,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/workspace.rs` — folder tree, file index, background search
 - `src/edit_ops.rs` — pure text operations, unit tested
 - `src/icons.rs` — vector icons drawn with the painter
+- `src/split.rs` — editor groups (split panes): a tree of rows/columns; tabs point at `App::docs` indices, each group has its own view id per document
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 
 ## Build, test, run

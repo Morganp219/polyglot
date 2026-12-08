@@ -12,6 +12,7 @@ mod edit_ops;
 mod git;
 mod highlight;
 mod icons;
+mod split;
 mod workspace;
 
 use std::path::PathBuf;

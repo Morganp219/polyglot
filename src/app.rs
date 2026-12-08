@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::edit_ops::{self, Edit};
 use crate::icons::{self, Icon};
+use crate::split::{self, Edge, GroupId};
 use crate::highlight::{to_color, DocHighlight, Highlighting};
 use crate::git::{self, Kind, LineMark};
 use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspace};
@@ -60,7 +61,6 @@ pub struct Doc {
     hl: DocHighlight,
     /// Selection to apply on the next frame (char indices) + whether to scroll there.
     jump: Option<(usize, usize)>,
-    cursor: (usize, usize),
     line_ending_crlf: bool,
     last_edit: f64,
     /// Committed version of the file (for change markers), loaded lazily.
@@ -83,6 +83,7 @@ enum Cmd {
     Indent, Outdent, MoveLineUp, MoveLineDown, DuplicateLine, DeleteLine, TabSize, IndentWithTabs,
     RefreshExplorer, NewFolder, ShowLanguages, Shortcuts, Quit,
     ShowGit, GitCommit, GitPull, GitPush, GitRefresh, GitStageAll,
+    SplitRight, SplitDown, JoinGroups, FocusNextGroup, FocusGroup1, FocusGroup2, FocusGroup3, MoveToNextGroup, MoveToPrevGroup,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -91,10 +92,13 @@ const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
 const CMD: Modifiers = Modifiers::COMMAND;
 const CMD_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
 const ALT: Modifiers = Modifiers::ALT;
+const CMD_ALT: Modifiers = Modifiers { alt: true, ..Modifiers::COMMAND };
 const ALT_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::ALT };
 
 /// (command, palette label, shortcut). Order matters for shortcut matching (more modifiers first).
 const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
+    (Cmd::MoveToNextGroup, "View: Move Editor into Next Group", sc(CMD_ALT, Key::ArrowRight)),
+    (Cmd::MoveToPrevGroup, "View: Move Editor into Previous Group", sc(CMD_ALT, Key::ArrowLeft)),
     (Cmd::Palette, "Show All Commands", sc(CMD_SHIFT, Key::P)),
     (Cmd::FindInFiles, "Search: Find in Files", sc(CMD_SHIFT, Key::F)),
     (Cmd::ShowExplorer, "View: Show Explorer", sc(CMD_SHIFT, Key::E)),
@@ -107,6 +111,13 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::MoveLineDown, "Edit: Move Line Down", sc(ALT, Key::ArrowDown)),
     (Cmd::ToggleWrap, "View: Toggle Word Wrap", sc(ALT, Key::Z)),
     (Cmd::QuickOpen, "Go to File…", sc(CMD, Key::P)),
+    (Cmd::SplitRight, "View: Split Editor Right", sc(CMD, Key::Backslash)),
+    (Cmd::SplitDown, "View: Split Editor Down", None),
+    (Cmd::JoinGroups, "View: Join All Editor Groups", None),
+    (Cmd::FocusNextGroup, "View: Focus Next Editor Group", None),
+    (Cmd::FocusGroup1, "View: Focus First Editor Group", sc(CMD, Key::Num1)),
+    (Cmd::FocusGroup2, "View: Focus Second Editor Group", sc(CMD, Key::Num2)),
+    (Cmd::FocusGroup3, "View: Focus Third Editor Group", sc(CMD, Key::Num3)),
     (Cmd::NewFile, "File: New Untitled File", sc(CMD, Key::N)),
     (Cmd::OpenFolder, "File: Open Folder…", sc(CMD, Key::O)),
     (Cmd::OpenFile, "File: Open File…", None),
@@ -239,6 +250,27 @@ struct SearchPanel {
     focus: bool,
 }
 
+/// A tab being dragged (egui drag-and-drop payload).
+#[derive(Clone, Copy, Debug)]
+struct TabDrag {
+    from: GroupId,
+    doc: usize,
+}
+
+/// Things the editor groups ask for while drawing, applied after the frame's panes are drawn.
+#[derive(Clone, Copy, Debug)]
+enum GroupAction {
+    Focus(GroupId),
+    Activate(GroupId, usize),
+    Close(GroupId, usize),
+    Split(GroupId, Edge),
+    /// Show this tab in a new pane on that side (the tab stays here too).
+    SplitWith(GroupId, usize, Edge),
+    Move { from: GroupId, doc: usize, to: GroupId, index: Option<usize> },
+    /// Split `target` on `edge` and move the tab into the new pane.
+    MoveSplit { from: GroupId, doc: usize, target: GroupId, edge: Edge },
+}
+
 // ------------------------------------------------------------------ app
 
 pub struct App {
@@ -246,7 +278,8 @@ pub struct App {
     settings: Settings,
     ws: Option<Workspace>,
     docs: Vec<Doc>,
-    active: Option<usize>,
+    /// Editor groups (split panes) and which tabs each one shows.
+    layout: split::Layout,
     next_id: u64,
     palette: Option<Palette>,
     modal: Option<Modal>,
@@ -272,7 +305,7 @@ impl App {
             settings,
             ws: None,
             docs: vec![],
-            active: None,
+            layout: split::Layout::new(),
             next_id: 1,
             palette: None,
             modal: None,
@@ -343,7 +376,8 @@ impl App {
 
     fn open_file(&mut self, path: &Path) -> Option<usize> {
         if let Some(i) = self.docs.iter().position(|d| d.path.as_deref() == Some(path)) {
-            self.active = Some(i);
+            self.set_active(Some(i));
+            self.selected = Some(path.to_path_buf());
             return Some(i);
         }
         let bytes = match std::fs::read(path) {
@@ -371,16 +405,15 @@ impl App {
             syntax,
             hl: DocHighlight::default(),
             jump: Some((0, 0)),
-            cursor: (1, 1),
             line_ending_crlf: crlf,
             last_edit: 0.0,
             head: None,
             marks: (0, vec![]),
         };
         self.next_id += 1;
-        let at = self.active.map(|a| a + 1).unwrap_or(self.docs.len());
-        self.docs.insert(at, doc);
-        self.active = Some(at);
+        self.docs.push(doc);
+        let at = self.docs.len() - 1;
+        self.set_active(Some(at));
         self.settings.recent.retain(|p| p != path);
         self.settings.recent.insert(0, path.to_path_buf());
         self.settings.recent.truncate(30);
@@ -399,14 +432,13 @@ impl App {
             syntax: "Plain Text".into(),
             hl: DocHighlight::default(),
             jump: Some((0, 0)),
-            cursor: (1, 1),
             line_ending_crlf: false,
             last_edit: 0.0,
             head: None,
             marks: (0, vec![]),
         });
         self.next_id += 1;
-        self.active = Some(self.docs.len() - 1);
+        self.set_active(Some(self.docs.len() - 1));
     }
 
     fn save(&mut self, i: usize, save_as: bool) -> bool {
@@ -453,12 +485,68 @@ impl App {
             return;
         }
         self.docs.remove(i);
-        self.active = match self.active {
-            _ if self.docs.is_empty() => None,
-            Some(a) if a > i => Some(a - 1),
-            Some(a) if a == i => Some(i.min(self.docs.len() - 1)),
-            a => a,
-        };
+        self.layout.doc_removed(i);
+    }
+
+    /// Close a tab in one group. The document itself only closes (asking about
+    /// unsaved changes) when no other group still shows it.
+    fn close_tab(&mut self, gid: GroupId, i: usize) {
+        if self.layout.views_of(i) > 1 {
+            self.layout.remove_tab(gid, i);
+            self.layout.prune();
+        } else {
+            self.close_doc(i, false);
+        }
+    }
+
+    /// The document in the focused group's active tab.
+    fn active(&self) -> Option<usize> {
+        self.layout.focused().active
+    }
+
+    /// Show a document in the focused group (adding a tab if needed).
+    fn set_active(&mut self, i: Option<usize>) {
+        match i {
+            Some(i) => self.layout.show(self.layout.focused, i),
+            None => self.layout.focused_mut().active = None,
+        }
+    }
+
+    /// The text editor widget id of a document as shown in a group. Every group
+    /// has its own view (cursor, selection, scroll) of the shared text.
+    fn view_id(&self, gid: GroupId, i: usize) -> Id {
+        self.docs[i].id.with(("view", gid))
+    }
+
+    /// Split the focused group. The active document opens in the new pane too.
+    fn split_focused(&mut self, edge: Edge, ctx: &egui::Context) {
+        let from = self.layout.focused;
+        let doc = self.active();
+        let new = self.layout.split(from, edge);
+        self.layout.focused = new;
+        if let Some(d) = doc {
+            self.layout.show(new, d);
+            self.copy_view(from, new, d, ctx);
+        }
+    }
+
+    /// Start a document's view in group `to` where its view in group `from` is
+    /// (cursor, selection, scroll), and focus it.
+    fn copy_view(&mut self, from: GroupId, to: GroupId, d: usize, ctx: &egui::Context) {
+        let (a, b) = (self.view_id(from, d), self.view_id(to, d));
+        if a != b {
+            if let Some(st) = egui::text_edit::TextEditState::load(ctx, a) {
+                st.store(ctx, b);
+            }
+            if let Some(off) = ctx.data(|m| m.get_temp::<f32>(a.with("offset"))) {
+                ctx.data_mut(|m| m.insert_temp(b.with("init-offset"), off));
+            }
+            let cursor = self.layout.group(from).filter(|g| g.active == Some(d)).map(|g| g.cursor);
+            if let (Some(c), Some(g)) = (cursor, self.layout.group_mut(to)) {
+                g.cursor = c;
+            }
+        }
+        ctx.memory_mut(|m| m.request_focus(b));
     }
 
     fn notify(&mut self, msg: impl Into<String>) {
@@ -471,9 +559,10 @@ impl App {
 
     /// Apply an edit to the active document and move its selection.
     fn apply_edit(&mut self, f: impl FnOnce(&str, (usize, usize)) -> Option<Edit>, ctx: &egui::Context) {
-        let Some(i) = self.active else { return };
+        let Some(i) = self.active() else { return };
+        let view = self.view_id(self.layout.focused, i);
         let d = &mut self.docs[i];
-        let sel = TextEditStateExt::selection(ctx, d.id);
+        let sel = TextEditStateExt::selection(ctx, view);
         if let Some(e) = f(&d.text, sel) {
             d.text = e.text;
             d.jump = Some(e.sel);
@@ -499,14 +588,14 @@ impl App {
                 }
             }
             Cmd::Save => {
-                if let Some(i) = self.active {
+                if let Some(i) = self.active() {
                     if self.save(i, false) {
                         self.notify("Saved");
                     }
                 }
             }
             Cmd::SaveAs => {
-                if let Some(i) = self.active {
+                if let Some(i) = self.active() {
                     self.save(i, true);
                 }
             }
@@ -519,8 +608,8 @@ impl App {
                 self.notify("All files saved");
             }
             Cmd::CloseTab => {
-                if let Some(i) = self.active {
-                    self.close_doc(i, false);
+                if let Some(i) = self.active() {
+                    self.close_tab(self.layout.focused, i);
                 }
             }
             Cmd::CloseAll => {
@@ -534,7 +623,7 @@ impl App {
                 }
             }
             Cmd::Revert => {
-                if let Some(i) = self.active {
+                if let Some(i) = self.active() {
                     let d = &mut self.docs[i];
                     d.text = d.saved.clone();
                 }
@@ -569,9 +658,11 @@ impl App {
             }
             Cmd::ToggleSidebar => self.settings.show_sidebar = !self.settings.show_sidebar,
             Cmd::NextTab | Cmd::PrevTab => {
-                if let Some(a) = self.active {
-                    let n = self.docs.len();
-                    self.active = Some(if cmd == Cmd::NextTab { (a + 1) % n } else { (a + n - 1) % n });
+                let g = self.layout.focused();
+                if let Some(p) = g.active.and_then(|a| g.tabs.iter().position(|t| *t == a)) {
+                    let n = g.tabs.len();
+                    let next = g.tabs[if cmd == Cmd::NextTab { (p + 1) % n } else { (p + n - 1) % n }];
+                    self.set_active(Some(next));
                 }
             }
             Cmd::ZoomIn => self.settings.font_size = (self.settings.font_size + 1.0).min(40.0),
@@ -587,7 +678,7 @@ impl App {
                 self.notify(if self.settings.insert_spaces { "Indent using spaces" } else { "Indent using tabs" });
             }
             Cmd::ToggleComment => {
-                let syntax = self.active.map(|i| self.docs[i].syntax.clone()).unwrap_or_default();
+                let syntax = self.active().map(|i| self.docs[i].syntax.clone()).unwrap_or_default();
                 let (line, block) = edit_ops::comment_tokens(&syntax);
                 self.apply_edit(|t, s| Some(edit_ops::toggle_comment(t, s, line, block)), ctx);
             }
@@ -638,6 +729,40 @@ impl App {
                 }
             }
             Cmd::GitRefresh => self.refresh_git(),
+            Cmd::SplitRight => self.split_focused(Edge::Right, ctx),
+            Cmd::SplitDown => self.split_focused(Edge::Bottom, ctx),
+            Cmd::JoinGroups => {
+                // Tabs coming from other groups keep their cursor and scroll position.
+                let keep = self.layout.focused;
+                let mut moved = vec![];
+                for g in self.layout.groups.iter().filter(|g| g.id != keep) {
+                    for &t in &g.tabs {
+                        if !self.layout.focused().tabs.contains(&t) && !moved.iter().any(|(_, x)| *x == t) {
+                            moved.push((g.id, t));
+                        }
+                    }
+                }
+                for (g, t) in moved {
+                    let (a, b) = (self.view_id(g, t), self.view_id(keep, t));
+                    if let Some(st) = egui::text_edit::TextEditState::load(ctx, a) {
+                        st.store(ctx, b);
+                    }
+                    if let Some(off) = ctx.data(|m| m.get_temp::<f32>(a.with("offset"))) {
+                        ctx.data_mut(|m| m.insert_temp(b.with("init-offset"), off));
+                    }
+                }
+                self.layout.join_all();
+            }
+            Cmd::FocusNextGroup => {
+                let n = self.layout.neighbour(self.layout.focused, true);
+                let p = self.layout.order().iter().position(|g| *g == n).unwrap_or(0);
+                self.focus_group(p + 1, ctx);
+            }
+            Cmd::FocusGroup1 => self.focus_group(1, ctx),
+            Cmd::FocusGroup2 => self.focus_group(2, ctx),
+            Cmd::FocusGroup3 => self.focus_group(3, ctx),
+            Cmd::MoveToNextGroup => self.move_to_group(true, ctx),
+            Cmd::MoveToPrevGroup => self.move_to_group(false, ctx),
         }
     }
 
@@ -923,8 +1048,9 @@ impl App {
     }
 
     fn selected_text(&self, ctx: &egui::Context) -> Option<String> {
-        let d = &self.docs[self.active?];
-        let (a, b) = TextEditStateExt::selection(ctx, d.id);
+        let i = self.active()?;
+        let d = &self.docs[i];
+        let (a, b) = TextEditStateExt::selection(ctx, self.view_id(self.layout.focused, i));
         if a == b {
             return None;
         }
@@ -1031,7 +1157,7 @@ impl App {
                 }
             }
             PalMode::Languages => {
-                let cur = self.active.map(|i| self.docs[i].syntax.clone()).unwrap_or_default();
+                let cur = self.layout.focused().active.map(|i| self.docs[i].syntax.clone()).unwrap_or_default();
                 for s in self.hl.languages() {
                     if let Some((score, m)) = fuzzy(&q, &s.name) {
                         let exts = s.file_extensions.iter().take(5).map(|e| e.as_str()).collect::<Vec<_>>().join(" ");
@@ -1041,12 +1167,12 @@ impl App {
                 }
             }
             PalMode::GotoLine => {
-                if let Some(i) = self.active {
+                if let Some(i) = self.layout.focused().active {
                     let total = self.docs[i].text.split('\n').count();
                     let mut parts = q.split([':', ',']).map(|s| s.trim().parse::<usize>().ok());
                     match (parts.next().flatten(), parts.next().flatten()) {
                         (Some(l), c) => items.push((0, item(format!("Go to line {}{}", l.min(total), c.map(|c| format!(", column {c}")).unwrap_or_default()), String::new(), String::new(), vec![], PalAction::Line(l.min(total).max(1), c.unwrap_or(1))))),
-                        _ => items.push((0, item(format!("Current line: {}. Type a line number between 1 and {total}.", self.docs[i].cursor.0), String::new(), String::new(), vec![], PalAction::None))),
+                        _ => items.push((0, item(format!("Current line: {}. Type a line number between 1 and {total}.", self.layout.focused().cursor.0), String::new(), String::new(), vec![], PalAction::None))),
                     }
                 }
             }
@@ -1229,12 +1355,12 @@ impl App {
                 Some(PalAction::Run(c)) => self.run(c, ctx),
                 Some(PalAction::Theme(t)) => self.settings.theme = t,
                 Some(PalAction::Language(l)) => {
-                    if let Some(i) = self.active {
+                    if let Some(i) = self.active() {
                         self.docs[i].syntax = l;
                     }
                 }
                 Some(PalAction::Line(l, c)) => {
-                    if let Some(i) = self.active {
+                    if let Some(i) = self.active() {
                         let d = &mut self.docs[i];
                         let start = edit_ops::line_start_char(&d.text, l);
                         let line_len = d.text.split('\n').nth(l - 1).map(|s| s.chars().count()).unwrap_or(0);
@@ -1283,7 +1409,7 @@ impl App {
         });
         let dirty: Vec<PathBuf> = self.docs.iter().filter(|d| d.dirty()).filter_map(|d| d.path.clone()).collect();
         let git_marks = self.git.status.as_ref().map(|s| s.by_path.clone()).unwrap_or_default();
-        let active_path = self.active.and_then(|i| self.docs[i].path.clone());
+        let active_path = self.layout.focused().active.and_then(|i| self.docs[i].path.clone());
         let mut open = None;
         let mut toggle = None;
         let mut modal = None;
@@ -1551,32 +1677,44 @@ impl App {
 
     // -------------------------------------------------------------- editor
 
-    fn tabs_ui(&mut self, ui: &mut Ui, accent: Color32) {
-        let mut close = None;
-        let mut activate = None;
-        let mut swap = None;
-        ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+    /// The pill tabs of one group. Tabs can be reordered and dragged to other
+    /// groups (or to the edge of a pane to split it). Returns each tab's rect.
+    fn tabs_ui(&mut self, ui: &mut Ui, gid: GroupId, accent: Color32, actions: &mut Vec<GroupAction>) -> Vec<(usize, egui::Rect)> {
+        let Some(g) = self.layout.group(gid) else { return vec![] };
+        let (tabs, group_active, focused) = (g.tabs.clone(), g.active, self.layout.focused == gid);
+        let multi = self.layout.groups.len() > 1;
+        let dragging = egui::DragAndDrop::payload::<TabDrag>(ui.ctx());
+        let mut rects = vec![];
+        ScrollArea::horizontal().id_salt(("tabs", gid)).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for (i, d) in self.docs.iter().enumerate() {
-                    let active = self.active == Some(i);
+                for &i in &tabs {
+                    let d = &self.docs[i];
+                    let active = group_active == Some(i);
+                    // The active tab of a group that doesn't have focus is drawn quieter.
+                    let strong = active && (focused || !multi);
+                    let being_dragged = dragging.as_ref().map(|p| p.from == gid && p.doc == i).unwrap_or(false);
                     let vis = ui.visuals().clone();
-                    let fg = if active { vis.strong_text_color() } else { vis.text_color().gamma_multiply(0.62) };
+                    let mut fg = if active { vis.strong_text_color() } else { vis.text_color().gamma_multiply(0.62) };
+                    if being_dragged {
+                        fg = fg.gamma_multiply(0.4);
+                    }
                     let font = FontId::proportional(13.0);
                     let title_w = ui.painter().layout_no_wrap(d.title.clone(), font.clone(), fg).size().x;
                     let w = title_w + 54.0;
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click_and_drag());
+                    rects.push((i, rect));
                     let lang = lang_color(&d.title, accent);
                     if active {
-                        ui.painter().rect_filled(rect, 9.0, lang.gamma_multiply(0.16));
-                        ui.painter().rect_stroke(rect, 9.0, egui::Stroke::new(1.0, lang.gamma_multiply(0.45)), egui::StrokeKind::Inside);
-                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, 9.0, lang.gamma_multiply(if strong { 0.16 } else { 0.07 }));
+                        ui.painter().rect_stroke(rect, 9.0, egui::Stroke::new(1.0, lang.gamma_multiply(if strong { 0.45 } else { 0.2 })), egui::StrokeKind::Inside);
+                    } else if resp.hovered() && dragging.is_none() {
                         ui.painter().rect_filled(rect, 9.0, vis.widgets.hovered.weak_bg_fill);
                     }
-                    ui.painter().circle_filled(egui::pos2(rect.left() + 14.0, rect.center().y), 4.0, if active { lang } else { lang.gamma_multiply(0.55) });
-                    ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, &d.title, font, fg);
+                    ui.painter().circle_filled(egui::pos2(rect.left() + 14.0, rect.center().y), 4.0, if strong { lang } else { lang.gamma_multiply(0.55) });
+                    ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, &d.title, font.clone(), fg);
                     let xr = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), Vec2::splat(18.0));
-                    let hovering_x = ui.rect_contains_pointer(xr);
+                    let hovering_x = dragging.is_none() && ui.rect_contains_pointer(xr);
                     if hovering_x {
                         ui.painter().rect_filled(xr, 5.0, vis.widgets.hovered.weak_bg_fill);
                     }
@@ -1586,25 +1724,50 @@ impl App {
                         ui.painter().text(xr.center(), egui::Align2::CENTER_CENTER, "×", FontId::proportional(15.0), fg);
                     }
                     if resp.clicked() {
-                        if hovering_x { close = Some(i) } else { activate = Some(i) }
+                        actions.push(if hovering_x { GroupAction::Close(gid, i) } else { GroupAction::Activate(gid, i) });
                     }
                     if resp.middle_clicked() {
-                        close = Some(i);
+                        actions.push(GroupAction::Close(gid, i));
                     }
-                    if resp.dragged() {
-                        let dx = resp.drag_delta().x;
-                        if dx > 0.0 && i + 1 < self.docs.len() && ui.input(|inp| inp.pointer.hover_pos().map(|p| p.x > rect.right() + 10.0).unwrap_or(false)) {
-                            swap = Some((i, i + 1));
-                        } else if dx < 0.0 && i > 0 && ui.input(|inp| inp.pointer.hover_pos().map(|p| p.x < rect.left() - 10.0).unwrap_or(false)) {
-                            swap = Some((i, i - 1));
+                    if resp.drag_started() {
+                        egui::DragAndDrop::set_payload(ui.ctx(), TabDrag { from: gid, doc: i });
+                    }
+                    if being_dragged {
+                        // A ghost of the tab follows the pointer.
+                        if let Some(p) = ui.ctx().pointer_interact_pos() {
+                            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("tab-ghost")));
+                            let ghost = egui::Rect::from_min_size(p + Vec2::new(10.0, 6.0), rect.size());
+                            painter.rect_filled(ghost, 9.0, ui.visuals().window_fill.lerp_to_gamma(lang, 0.18));
+                            painter.rect_stroke(ghost, 9.0, egui::Stroke::new(1.0, lang.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                            painter.circle_filled(egui::pos2(ghost.left() + 14.0, ghost.center().y), 4.0, lang);
+                            painter.text(egui::pos2(ghost.left() + 26.0, ghost.center().y), egui::Align2::LEFT_CENTER, &d.title, font, ui.visuals().strong_text_color());
                         }
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     }
                     let path = d.path.clone();
-                    resp.on_hover_text(path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| d.title.clone())).context_menu(|ui| {
+                    let resp = if dragging.is_none() { resp.on_hover_text(path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| d.title.clone())) } else { resp };
+                    resp.context_menu(|ui| {
                         if ui.button("Close").clicked() {
-                            close = Some(i);
+                            actions.push(GroupAction::Close(gid, i));
+                        }
+                        if tabs.len() > 1 && ui.button("Close Others").clicked() {
+                            for &t in tabs.iter().filter(|t| **t != i) {
+                                actions.push(GroupAction::Close(gid, t));
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Split Right").clicked() {
+                            actions.push(GroupAction::SplitWith(gid, i, Edge::Right));
+                        }
+                        if ui.button("Split Down").clicked() {
+                            actions.push(GroupAction::SplitWith(gid, i, Edge::Bottom));
+                        }
+                        if multi && ui.button("Move to Next Group").clicked() {
+                            let to = self.layout.neighbour(gid, true);
+                            actions.push(GroupAction::Move { from: gid, doc: i, to, index: None });
                         }
                         if let Some(p) = &path {
+                            ui.separator();
                             if ui.button("Copy Path").clicked() {
                                 ui.ctx().copy_text(p.display().to_string());
                             }
@@ -1613,23 +1776,233 @@ impl App {
                 }
             });
         });
-        if let Some((a, b)) = swap {
-            self.docs.swap(a, b);
-            if self.active == Some(a) {
-                self.active = Some(b);
+        rects
+    }
+
+    /// One editor group: a floating card with its own tabs, editor and status chips.
+    /// While a tab is dragged, the card shows where it would land.
+    fn group_ui(&mut self, ui: &mut Ui, gid: GroupId, accent: Color32, actions: &mut Vec<GroupAction>) {
+        let multi = self.layout.groups.len() > 1;
+        let focused = self.layout.focused == gid;
+        let editor_bg = ui.visuals().extreme_bg_color;
+        let outline = if multi && focused { accent.gamma_multiply(0.35) } else { Color32::TRANSPARENT };
+        let card = ui.max_rect();
+        let mut tab_bar = None;
+        let mut tab_rects = vec![];
+        let mut body = card;
+        egui::Frame::new().fill(editor_bg).corner_radius(14.0).stroke(egui::Stroke::new(1.0, outline)).inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 6 }).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            let has_tabs = self.layout.group(gid).map(|g| !g.tabs.is_empty()).unwrap_or(false);
+            if has_tabs {
+                let r = ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    let w = (ui.available_width() - 64.0).max(40.0);
+                    tab_rects = ui.allocate_ui(Vec2::new(w, 30.0), |ui| self.tabs_ui(ui, gid, accent, actions)).inner;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if icons::small(ui, Icon::SplitDown, "Split Down").clicked() {
+                            actions.push(GroupAction::Split(gid, Edge::Bottom));
+                        }
+                        let kb = COMMANDS.iter().find(|c| c.0 == Cmd::SplitRight).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                        if icons::small(ui, Icon::SplitRight, &format!("Split Right ({kb})")).clicked() {
+                            actions.push(GroupAction::Split(gid, Edge::Right));
+                        }
+                    });
+                });
+                tab_bar = Some(r.response.rect);
+                ui.add_space(4.0);
+            }
+            if focused && self.find.is_some() {
+                self.find_bar_ui(ui);
+            }
+            let footer_h = 28.0;
+            let has_doc = self.layout.group(gid).and_then(|g| g.active).is_some();
+            let avail = ui.available_size();
+            body = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(avail.x, (avail.y - footer_h).max(50.0)));
+            ui.allocate_ui(Vec2::new(avail.x, (avail.y - footer_h).max(50.0)), |ui| {
+                ui.set_min_size(ui.available_size());
+                self.editor_ui(ui, gid, accent);
+            });
+            if has_doc {
+                ui.allocate_ui(Vec2::new(avail.x, footer_h), |ui| self.status_ui(ui, gid, accent));
+            }
+        });
+        // Clicking anywhere in a pane focuses it.
+        if !focused && ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(card) {
+            actions.push(GroupAction::Focus(gid));
+        }
+
+        // ---- Dropping a dragged tab
+        let Some(drag) = egui::DragAndDrop::payload::<TabDrag>(ui.ctx()) else { return };
+        let Some(pos) = ui.ctx().pointer_hover_pos() else { return };
+        if !card.contains(pos) {
+            return;
+        }
+        let released = ui.input(|i| i.pointer.any_released());
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new(("drop", gid))));
+        let fill = accent.gamma_multiply(0.14);
+        let stroke = egui::Stroke::new(1.5, accent.gamma_multiply(0.7));
+        let source_tabs = self.layout.group(drag.from).map(|g| g.tabs.len()).unwrap_or(0);
+        let over_tabs = tab_bar.map(|r| r.expand2(Vec2::new(0.0, 4.0)).contains(pos)).unwrap_or(false);
+        let target = if over_tabs {
+            // Insert between tabs: a bar shows the spot.
+            let index = tab_rects.iter().filter(|(_, r)| r.center().x < pos.x).count();
+            let x = match (tab_rects.get(index.wrapping_sub(1)), tab_rects.get(index)) {
+                (_, Some((_, r))) => r.left() - 2.0,
+                (Some((_, r)), None) => r.right() + 2.0,
+                (None, None) => tab_bar.map(|r| r.left() + 8.0).unwrap_or(pos.x),
+            };
+            let y = tab_rects.first().map(|(_, r)| r.y_range()).unwrap_or(tab_bar.unwrap().y_range());
+            painter.rect_filled(egui::Rect::from_x_y_ranges(x - 1.5..=x + 1.5, y), 1.5, accent);
+            Some(GroupAction::Move { from: drag.from, doc: drag.doc, to: gid, index: Some(index) })
+        } else if body.contains(pos) {
+            // Middle of the pane: move into this group. Near an edge: split.
+            let rel = (pos - body.min) / body.size();
+            let edge_zone = 0.28;
+            let edge = [
+                (rel.x, Edge::Left),
+                (1.0 - rel.x, Edge::Right),
+                (rel.y, Edge::Top),
+                (1.0 - rel.y, Edge::Bottom),
+            ]
+            .into_iter()
+            .filter(|(d, _)| *d < edge_zone)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, e)| e);
+            // A pane's only tab can't be split off from itself, and dropping it back is a no-op.
+            let pointless = drag.from == gid && (edge.is_none() || source_tabs <= 1);
+            if pointless {
+                None
+            } else {
+                let preview = match edge {
+                    None => body,
+                    Some(Edge::Left) => egui::Rect::from_min_max(body.min, egui::pos2(body.center().x, body.bottom())),
+                    Some(Edge::Right) => egui::Rect::from_min_max(egui::pos2(body.center().x, body.top()), body.max),
+                    Some(Edge::Top) => egui::Rect::from_min_max(body.min, egui::pos2(body.right(), body.center().y)),
+                    Some(Edge::Bottom) => egui::Rect::from_min_max(egui::pos2(body.left(), body.center().y), body.max),
+                };
+                let preview = preview.shrink(6.0);
+                painter.rect_filled(preview, 12.0, fill);
+                painter.rect_stroke(preview, 12.0, stroke, egui::StrokeKind::Inside);
+                let label = match edge {
+                    None => "Move here",
+                    Some(Edge::Left) => "Split left",
+                    Some(Edge::Right) => "Split right",
+                    Some(Edge::Top) => "Split up",
+                    Some(Edge::Bottom) => "Split down",
+                };
+                let font = FontId::proportional(12.5);
+                let galley = painter.layout_no_wrap(label.into(), font, ui.visuals().strong_text_color());
+                let chip = egui::Rect::from_center_size(preview.center(), galley.size() + Vec2::new(24.0, 12.0));
+                painter.rect_filled(chip, chip.height() / 2.0, ui.visuals().window_fill);
+                painter.rect_stroke(chip, chip.height() / 2.0, stroke, egui::StrokeKind::Inside);
+                painter.galley(chip.center() - galley.size() / 2.0, galley, Color32::WHITE);
+                Some(match edge {
+                    None => GroupAction::Move { from: drag.from, doc: drag.doc, to: gid, index: None },
+                    Some(e) => GroupAction::MoveSplit { from: drag.from, doc: drag.doc, target: gid, edge: e },
+                })
+            }
+        } else {
+            None
+        };
+        if released {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            if let Some(a) = target {
+                actions.push(a);
             }
         }
-        if let Some(i) = activate {
-            self.active = Some(i);
-            self.selected = self.docs[i].path.clone();
+    }
+
+    /// Apply what the groups asked for this frame (after drawing, so indices stay valid while drawing).
+    fn apply_group_actions(&mut self, actions: Vec<GroupAction>, ctx: &egui::Context) {
+        for a in actions {
+            match a {
+                GroupAction::Focus(g) => {
+                    if self.layout.group(g).is_some() {
+                        self.layout.focused = g;
+                    }
+                }
+                GroupAction::Activate(g, i) => {
+                    self.layout.focused = g;
+                    self.layout.show(g, i);
+                    self.selected = self.docs[i].path.clone();
+                    ctx.memory_mut(|m| m.request_focus(self.view_id(g, i)));
+                }
+                GroupAction::Close(g, i) => {
+                    if i < self.docs.len() && self.layout.group(g).map(|x| x.tabs.contains(&i)).unwrap_or(false) {
+                        self.close_tab(g, i);
+                        // Only the first unsaved close can ask; the rest wait for the next click.
+                        if self.modal.is_some() {
+                            break;
+                        }
+                    }
+                }
+                GroupAction::Split(g, edge) => {
+                    self.layout.focused = g;
+                    self.split_focused(edge, ctx);
+                }
+                GroupAction::SplitWith(g, i, edge) => {
+                    self.layout.focused = g;
+                    self.layout.show(g, i);
+                    self.split_focused(edge, ctx);
+                }
+                GroupAction::Move { from, doc, to, index } => {
+                    // Copy the view before the move: the source group may close.
+                    let keep_view = !self.layout.group(to).map(|g| g.tabs.contains(&doc)).unwrap_or(false);
+                    if keep_view {
+                        self.copy_view(from, to, doc, ctx);
+                    }
+                    self.layout.move_tab(from, doc, to, index);
+                    ctx.memory_mut(|m| m.request_focus(self.view_id(to, doc)));
+                }
+                GroupAction::MoveSplit { from, doc, target, edge } => {
+                    let new = self.layout.split(target, edge);
+                    self.copy_view(from, new, doc, ctx);
+                    self.layout.move_tab(from, doc, new, None);
+                }
+            }
         }
-        if let Some(i) = close {
-            self.close_doc(i, false);
+    }
+
+    /// Move the active tab to the next or previous group, splitting if there is none.
+    fn move_to_group(&mut self, forward: bool, ctx: &egui::Context) {
+        let Some(doc) = self.active() else { return };
+        let from = self.layout.focused;
+        if self.layout.groups.len() == 1 {
+            if self.layout.focused().tabs.len() <= 1 {
+                return;
+            }
+            let new = self.layout.split(from, if forward { Edge::Right } else { Edge::Left });
+            self.copy_view(from, new, doc, ctx);
+            self.layout.move_tab(from, doc, new, None);
+            return;
+        }
+        let to = self.layout.neighbour(from, forward);
+        if !self.layout.group(to).map(|g| g.tabs.contains(&doc)).unwrap_or(false) {
+            self.copy_view(from, to, doc, ctx);
+        }
+        self.layout.move_tab(from, doc, to, None);
+        ctx.memory_mut(|m| m.request_focus(self.view_id(to, doc)));
+    }
+
+    /// Focus group `n` (1-based, reading order). Asking for the next one past the end splits.
+    fn focus_group(&mut self, n: usize, ctx: &egui::Context) {
+        let order = self.layout.order();
+        if let Some(&g) = order.get(n - 1) {
+            self.layout.focused = g;
+            if let Some(i) = self.layout.focused().active {
+                ctx.memory_mut(|m| m.request_focus(self.view_id(g, i)));
+            }
+        } else if n == order.len() + 1 && self.active().is_some() {
+            self.layout.focused = *order.last().unwrap();
+            self.split_focused(Edge::Right, ctx);
         }
     }
 
     fn find_bar_ui(&mut self, ui: &mut Ui) {
-        let Some(i) = self.active else { return };
+        let Some(i) = self.active() else { return };
+        let view = self.view_id(self.layout.focused, i);
         let Some(fb) = &mut self.find else { return };
         let d = &mut self.docs[i];
         let mut close = false;
@@ -1660,7 +2033,7 @@ impl App {
         });
         if (next || prev) && !fb.query.is_empty() {
             let (hay, needle) = if fb.case { (d.text.clone(), fb.query.clone()) } else { (d.text.to_lowercase(), fb.query.to_lowercase()) };
-            let sel = TextEditStateExt::selection(ui.ctx(), d.id);
+            let sel = TextEditStateExt::selection(ui.ctx(), view);
             let cur = edit_ops::char_to_byte(&d.text, if next { sel.0.max(sel.1) } else { sel.0.min(sel.1) });
             let found = if next {
                 hay[cur.min(hay.len())..].find(&needle).map(|x| x + cur).or_else(|| hay.find(&needle))
@@ -1677,11 +2050,16 @@ impl App {
         }
     }
 
-    fn editor_ui(&mut self, ui: &mut Ui, accent: Color32) {
-        let Some(i) = self.active else {
-            self.welcome_ui(ui);
+    fn editor_ui(&mut self, ui: &mut Ui, gid: GroupId, accent: Color32) {
+        let Some(i) = self.layout.group(gid).and_then(|g| g.active) else {
+            if self.layout.groups.len() == 1 {
+                self.welcome_ui(ui);
+            }
             return;
         };
+        let is_focused = self.layout.focused == gid;
+        let view = self.view_id(gid, i);
+        let cursor_line = self.layout.group(gid).map(|g| g.cursor.0).unwrap_or(1);
         let theme = self.hl.theme(&self.settings.theme);
         let line_hl = accent.gamma_multiply(0.07);
         let gutter_fg = theme.settings.gutter_foreground.map(to_color).unwrap_or(ui.visuals().text_color().gamma_multiply(0.45));
@@ -1697,25 +2075,27 @@ impl App {
 
         // Apply a pending selection (go to line, search result, edit command)
         let mut scroll_to = None;
-        if let Some((a, b)) = d.jump.take() {
-            let mut st = egui::text_edit::TextEditState::load(ui.ctx(), d.id).unwrap_or_default();
+        // Only the focused pane follows jumps; other views of the same file keep their place.
+        if let Some((a, b)) = if is_focused { d.jump.take() } else { None } {
+            let mut st = egui::text_edit::TextEditState::load(ui.ctx(), view).unwrap_or_default();
             st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
-            st.store(ui.ctx(), d.id);
-            ui.memory_mut(|m| m.request_focus(d.id));
+            st.store(ui.ctx(), view);
+            ui.memory_mut(|m| m.request_focus(view));
             scroll_to = Some(edit_ops::line_col(&d.text, b.max(a)).0);
         }
 
         // Tab / Shift+Tab: indent with spaces, block indent for multi-line selections.
-        let focused = ui.memory(|m| m.has_focus(d.id));
+        let focused = ui.memory(|m| m.has_focus(view));
+        let mut take_focus = false;
         if focused && self.palette.is_none() {
             let (tab, shift_tab) = ui.input_mut(|inp| (inp.consume_key(Modifiers::NONE, Key::Tab), inp.consume_key(Modifiers::SHIFT, Key::Tab)));
             if tab || shift_tab {
-                let sel = TextEditStateExt::selection(ui.ctx(), d.id);
+                let sel = TextEditStateExt::selection(ui.ctx(), view);
                 let e = if tab { edit_ops::indent(&d.text, sel, &unit) } else { edit_ops::outdent(&d.text, sel, &unit) };
                 d.text = e.text;
-                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), d.id).unwrap_or_default();
+                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), view).unwrap_or_default();
                 st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(e.sel.0), CCursor::new(e.sel.1))));
-                st.store(ui.ctx(), d.id);
+                st.store(ui.ctx(), view);
             }
         }
 
@@ -1738,16 +2118,19 @@ impl App {
             _ => vec![],
         };
         let prev_len = d.text.len();
-        let mut scroll = ScrollArea::both().id_salt(d.id.with("scroll")).auto_shrink(false);
+        let mut scroll = ScrollArea::both().id_salt(view.with("scroll")).auto_shrink(false);
         if let Some(line) = scroll_to {
             let visible = ui.available_height();
-            let cur = ui.ctx().data(|m| m.get_temp::<f32>(d.id.with("offset"))).unwrap_or(0.0);
+            let cur = ui.ctx().data(|m| m.get_temp::<f32>(view.with("offset"))).unwrap_or(0.0);
             let y = (line as f32 - 1.0) * row_h;
             if y < cur || y > cur + visible - row_h * 3.0 {
                 scroll = scroll.vertical_scroll_offset((y - visible / 3.0).max(0.0));
             }
         }
-        let cursor_line = d.cursor.0;
+        // A new split starts scrolled where the pane it came from was.
+        if let Some(y) = ui.ctx().data_mut(|m| m.remove_temp::<f32>(view.with("init-offset"))) {
+            scroll = scroll.vertical_scroll_offset(y);
+        }
         let out = scroll.show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -1795,7 +2178,7 @@ impl App {
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
                 TextEdit::multiline(&mut d.text)
-                    .id(d.id)
+                    .id(view)
                     .code_editor()
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::symmetric(0, 2))
@@ -1807,7 +2190,7 @@ impl App {
             })
             .inner
         });
-        ui.ctx().data_mut(|m| m.insert_temp(d.id.with("offset"), out.state.clamped_offset().y));
+        ui.ctx().data_mut(|m| m.insert_temp(view.with("offset"), out.state.clamped_offset().y));
         let te = out.inner;
         if te.response.changed() {
             d.last_edit = ui.input(|i| i.time);
@@ -1819,16 +2202,25 @@ impl App {
                         d.text = e.text;
                         let mut st = te.state.clone();
                         st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(e.sel.0))));
-                        st.store(ui.ctx(), d.id);
+                        st.store(ui.ctx(), view);
                     }
                 }
             }
         }
-        if let Some(r) = te.cursor_range {
-            d.cursor = edit_ops::line_col(&d.text, r.primary.index.0);
+        let cursor = te.cursor_range.map(|r| edit_ops::line_col(&d.text, r.primary.index.0));
+        if is_focused && !ui.memory(|m| m.focused().is_some()) && self.palette.is_none() && self.modal.is_none() && self.find.is_none() {
+            ui.memory_mut(|m| m.request_focus(view));
         }
-        if !ui.memory(|m| m.focused().is_some()) && self.palette.is_none() && self.modal.is_none() && self.find.is_none() {
-            ui.memory_mut(|m| m.request_focus(d.id));
+        if !is_focused && te.response.has_focus() {
+            take_focus = true;
+        }
+        if let Some(g) = self.layout.group_mut(gid) {
+            if let Some(c) = cursor {
+                g.cursor = c;
+            }
+        }
+        if take_focus {
+            self.layout.focused = gid;
         }
         // Auto save one second after the last keystroke
         if settings.auto_save && d.dirty() && d.path.is_some() {
@@ -1875,7 +2267,9 @@ impl App {
         });
     }
 
-    fn status_ui(&mut self, ui: &mut Ui, accent: Color32) {
+    fn status_ui(&mut self, ui: &mut Ui, gid: GroupId, accent: Color32) {
+        let (active, cursor) = self.layout.group(gid).map(|g| (g.active, g.cursor)).unwrap_or((None, (1, 1)));
+        let is_focused = self.layout.focused == gid;
         let chip = |ui: &mut Ui, text: String, color: Option<Color32>, tip: &str| -> bool {
             let font = FontId::proportional(11.5);
             let fg = ui.visuals().text_color().gamma_multiply(0.8);
@@ -1893,7 +2287,7 @@ impl App {
         };
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if let (Some(i), Some(ws)) = (self.active, &self.ws) {
+            if let (Some(i), Some(ws)) = (active, &self.ws) {
                 if let Some(p) = &self.docs[i].path {
                     ui.add_space(6.0);
                     ui.label(RichText::new(ws.rel(p).replace('/', "  /  ")).size(11.5).weak());
@@ -1904,18 +2298,23 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
-                if let Some(i) = self.active {
+                if let Some(i) = active {
                     let d = &self.docs[i];
-                    let (syntax, crlf, cur) = (d.syntax.clone(), d.line_ending_crlf, d.cursor);
+                    let (syntax, crlf, cur) = (d.syntax.clone(), d.line_ending_crlf, cursor);
+                    // Status chips act on the focused pane, so clicking one focuses this pane first.
+                    let accent = if is_focused { accent } else { lang_color(&d.title, accent).gamma_multiply(0.6) };
                     if chip(ui, syntax, Some(accent), "Language mode") {
+                        self.layout.focused = gid;
                         self.pending_cmds.push(Cmd::PickLanguage);
                     }
                     let ind = if self.settings.insert_spaces { format!("{} spaces", self.settings.tab_size) } else { format!("tabs {}", self.settings.tab_size) };
                     if chip(ui, ind, None, "Indentation") {
+                        self.layout.focused = gid;
                         self.pending_cmds.push(Cmd::TabSize);
                     }
                     chip(ui, if crlf { "CRLF".into() } else { "LF".into() }, None, "Line endings");
                     if chip(ui, format!("{}:{}", cur.0, cur.1), None, "Go to line") {
+                        self.layout.focused = gid;
                         self.pending_cmds.push(Cmd::GotoLine);
                     }
                 }
@@ -2107,7 +2506,7 @@ impl App {
     fn accent_color(&mut self, ctx: &egui::Context) -> Color32 {
         let theme = self.hl.theme(&self.settings.theme);
         let fallback = theme.settings.caret.map(to_color).filter(|c| egui::ecolor::Hsva::from(*c).s > 0.25).unwrap_or(Color32::from_rgb(122, 162, 247));
-        let target = self.active.map(|i| lang_color(&self.docs[i].title, fallback)).unwrap_or(fallback);
+        let target = self.active().map(|i| lang_color(&self.docs[i].title, fallback)).unwrap_or(fallback);
         let t = 0.35;
         let r = ctx.animate_value_with_time(Id::new("acc-r"), target.r() as f32, t);
         let g = ctx.animate_value_with_time(Id::new("acc-g"), target.g() as f32, t);
@@ -2275,7 +2674,7 @@ impl eframe::App for App {
         self.handle_shortcuts(&ctx);
         self.poll_git(&ctx);
 
-        let title = match self.active {
+        let title = match self.active() {
             Some(i) => format!("{}{} — {} — Polyglot", if self.docs[i].dirty() { "● " } else { "" }, self.docs[i].title, self.ws.as_ref().map(|w| w.name()).unwrap_or_default()),
             None => "Polyglot".into(),
         };
@@ -2284,7 +2683,6 @@ impl eframe::App for App {
         let accent = self.accent_color(&ctx);
         let desk = ctx.global_style().visuals.panel_fill;
         let card = ctx.global_style().visuals.window_fill;
-        let editor_bg = ctx.global_style().visuals.extreme_bg_color;
 
         // ---- Top bar: logo, workspace, a single search pill, a few icons. No menu bar.
         egui::Panel::top("topbar").exact_size(48.0).frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 14, right: 12, top: 8, bottom: 4 })).show(ui, |ui| {
@@ -2425,31 +2823,43 @@ impl eframe::App for App {
                 });
         }
 
-        // ---- Editor: a floating card with pill tabs on top and status chips at the bottom
+        // ---- Editors: one floating card per group, with pill tabs on top and status chips at the bottom
+        let mut actions = vec![];
         egui::CentralPanel::default().frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 6, right: 10, top: 4, bottom: 10 })).show(ui, |ui| {
-            egui::Frame::new().fill(editor_bg).corner_radius(14.0).inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 6 }).show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                if !self.docs.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        self.tabs_ui(ui, accent);
-                    });
-                    ui.add_space(4.0);
+            let area = ui.available_rect_before_wrap();
+            ui.allocate_rect(area, Sense::hover());
+            let gap = 8.0;
+            let (panes, splitters) = self.layout.rects(area, gap);
+            for (gid, r) in panes {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(("group", gid)));
+                self.group_ui(&mut child, gid, accent, &mut actions);
+            }
+            // Dividers between panes: drag to resize.
+            for sp in splitters {
+                let resp = ui.interact(sp.rect.expand(2.0), Id::new(("splitter", sp.path.clone())), Sense::drag());
+                let horizontal = sp.dir == split::Dir::Row;
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(if horizontal { egui::CursorIcon::ResizeColumn } else { egui::CursorIcon::ResizeRow });
+                    let c = sp.rect.center();
+                    let handle = if horizontal { egui::Rect::from_center_size(c, Vec2::new(3.0, 36.0)) } else { egui::Rect::from_center_size(c, Vec2::new(36.0, 3.0)) };
+                    ui.painter().rect_filled(handle, 1.5, accent.gamma_multiply(if resp.dragged() { 0.9 } else { 0.55 }));
                 }
-                if self.find.is_some() {
-                    self.find_bar_ui(ui);
+                if resp.dragged() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let ratio = if horizontal {
+                            (p.x - sp.span.left() - gap / 2.0) / (sp.span.width() - gap)
+                        } else {
+                            (p.y - sp.span.top() - gap / 2.0) / (sp.span.height() - gap)
+                        };
+                        self.layout.set_ratio(&sp.path, ratio);
+                    }
                 }
-                let footer_h = 28.0;
-                let avail = ui.available_size();
-                ui.allocate_ui(Vec2::new(avail.x, (avail.y - footer_h).max(50.0)), |ui| {
-                    ui.set_min_size(ui.available_size());
-                    self.editor_ui(ui, accent);
-                });
-                if self.active.is_some() {
-                    ui.allocate_ui(Vec2::new(avail.x, footer_h), |ui| self.status_ui(ui, accent));
+                if resp.double_clicked() {
+                    self.layout.set_ratio(&sp.path, 0.5);
                 }
-            });
+            }
         });
+        self.apply_group_actions(actions, &ctx);
 
         if self.palette.is_some() {
             self.palette_ui(&ctx);
