@@ -1,0 +1,8 @@
+:root { --accent: #3b82f6; }
+
+.title {
+  font: 600 2rem/1.2 system-ui, sans-serif;
+  color: var(--accent);
+}
+
+@media (max-width: 600px) { .title { font-size: 1.5rem; } }

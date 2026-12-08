@@ -1,0 +1,22 @@
+[package]
+name = "polyglot"
+version = "0.1.0"
+edition = "2021"
+description = "A fast native code editor with syntax highlighting for 200+ languages"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+rfd = "0.18"
+ignore = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[profile.dev.package."*"]
+opt-level = 2

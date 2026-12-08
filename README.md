@@ -1,0 +1,61 @@
+# Polyglot
+
+A fast, native code editor written in Rust. No Electron, no web view: the whole UI is drawn with [egui](https://github.com/emilk/egui), and highlighting uses Sublime Text / TextMate grammars through [syntect](https://github.com/trishume/syntect) and bat's grammar collection ([two-face](https://github.com/CosmicHorrorDev/two-face)).
+
+![Polyglot editing Rust](docs/screenshots/1-rust.png)
+
+## Features
+
+- **194 languages highlighted out of the box**, picked by file name, extension, or shebang line. Add any other language by dropping a `.sublime-syntax` file into `~/.config/polyglot/syntaxes` (Windows: `%APPDATA%\polyglot\syntaxes`).
+- **29 color themes** with live preview (Catppuccin, Dracula, Nord, Gruvbox, Solarized, GitHub, Monokai, One Half and more). The whole window follows the theme.
+- **Explorer** with folders, file badges, new file / folder, rename, delete, and drag-and-drop to open.
+- **Tabs** with unsaved-change dots, middle-click to close, drag to reorder.
+- **Find in files** in the background (respects `.gitignore`), with match case, whole word, regex, include filters, and Replace All.
+- **Quick open** (`Ctrl+P`) with fuzzy matching, **command palette** (`Ctrl+Shift+P`), **go to line** (`Ctrl+G`).
+- **Editing helpers**: auto-indent, Tab / Shift+Tab block indent, toggle comment for each language, move / duplicate / delete lines, find in file.
+- Incremental highlighting: only lines from the first edit onward are re-parsed, so large files stay smooth.
+- Auto save, word wrap, zoom, CRLF preserved on save, settings remembered between runs.
+
+## Build and run
+
+You need Rust 1.85 or newer ([rustup.rs](https://rustup.rs)).
+
+```sh
+cargo run --release -- path/to/folder   # or a single file
+cargo run --release -- examples/polyglot-demo
+```
+
+On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
+
+## Keyboard shortcuts
+
+| Action | Shortcut |
+| --- | --- |
+| Command palette | Ctrl/Cmd+Shift+P |
+| Go to file | Ctrl/Cmd+P |
+| Find in files | Ctrl/Cmd+Shift+F |
+| Find in file | Ctrl/Cmd+F |
+| Go to line | Ctrl/Cmd+G |
+| Save / Save As | Ctrl/Cmd+S / Ctrl/Cmd+Shift+S |
+| Close tab | Ctrl/Cmd+W |
+| Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab |
+| Toggle comment | Ctrl/Cmd+/ |
+| Move line up / down | Alt+Up / Alt+Down |
+| Duplicate line | Alt+Shift+Down |
+| Delete line | Ctrl/Cmd+Shift+K |
+| Toggle sidebar | Ctrl/Cmd+B |
+| Zoom in / out | Ctrl/Cmd+= / Ctrl/Cmd+- |
+
+## Code layout
+
+- `src/app.rs` — window layout, explorer, tabs, editor, palette, search panel, status bar
+- `src/highlight.rs` — grammar detection and incremental syntax highlighting
+- `src/workspace.rs` — folder listing, file index, background find-in-files
+- `src/edit_ops.rs` — text operations (indent, comment, move lines), with unit tests
+- `src/icons.rs` — vector icons
+
+## Roadmap
+
+- Language servers (LSP) for completions, go to definition and diagnostics
+- Tree-sitter for code folding and smarter selection
+- Split editors, minimap, integrated terminal, git status in the explorer

@@ -1,0 +1,105 @@
+//! Vector icons drawn with the painter, so the UI never depends on icon fonts.
+
+use eframe::egui::{self, pos2, vec2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui};
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Files,
+    Search,
+    Gear,
+    Palette,
+    NewFile,
+    NewFolder,
+    Refresh,
+    ChevronRight,
+    ChevronDown,
+    Folder,
+}
+
+pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
+    let s = Stroke::new((r.width() / 14.0).clamp(1.2, 1.8), color);
+    let c = r.center();
+    let u = r.width() / 24.0; // design grid: 24 units
+    let at = |x: f32, y: f32| pos2(r.left() + x * u, r.top() + y * u);
+    let poly = |pts: &[Pos2]| Shape::line(pts.to_vec(), s);
+    match icon {
+        Icon::Files => {
+            p.add(poly(&[at(14.0, 2.0), at(6.0, 2.0), at(5.0, 3.0), at(5.0, 21.0), at(6.0, 22.0), at(18.0, 22.0), at(19.0, 21.0), at(19.0, 7.0), at(14.0, 2.0), at(14.0, 7.0), at(19.0, 7.0)]));
+        }
+        Icon::Search => {
+            p.circle_stroke(at(10.5, 10.5), 6.5 * u, s);
+            p.line_segment([at(15.5, 15.5), at(21.0, 21.0)], s);
+        }
+        Icon::Gear => {
+            p.circle_stroke(c, 3.0 * u, s);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment([c + d * 6.5 * u, c + d * 9.5 * u], Stroke::new(s.width * 1.8, color));
+            }
+            p.circle_stroke(c, 6.5 * u, s);
+        }
+        Icon::Palette => {
+            p.circle_stroke(c, 9.0 * u, s);
+            for (x, y) in [(8.0, 9.0), (12.0, 7.0), (16.0, 9.0), (8.5, 14.0)] {
+                p.circle_filled(at(x, y), 1.5 * u, color);
+            }
+        }
+        Icon::NewFile => {
+            p.add(poly(&[at(13.0, 3.0), at(6.0, 3.0), at(6.0, 21.0), at(18.0, 21.0), at(18.0, 8.0), at(13.0, 3.0), at(13.0, 8.0), at(18.0, 8.0)]));
+            p.line_segment([at(12.0, 11.0), at(12.0, 18.0)], s);
+            p.line_segment([at(8.5, 14.5), at(15.5, 14.5)], s);
+        }
+        Icon::NewFolder | Icon::Folder => {
+            p.add(poly(&[at(3.0, 6.0), at(9.0, 6.0), at(11.0, 8.0), at(21.0, 8.0), at(21.0, 19.0), at(3.0, 19.0), at(3.0, 6.0)]));
+            if matches!(icon, Icon::NewFolder) {
+                p.line_segment([at(12.0, 10.5), at(12.0, 16.5)], s);
+                p.line_segment([at(9.0, 13.5), at(15.0, 13.5)], s);
+            }
+        }
+        Icon::Refresh => {
+            let pts: Vec<Pos2> = (0..=20).map(|i| {
+                let a = -0.4 + i as f32 / 20.0 * 5.0;
+                c + vec2(a.cos(), a.sin()) * 7.0 * u
+            }).collect();
+            let end = *pts.last().unwrap();
+            p.add(Shape::line(pts, s));
+            p.line_segment([end, end + vec2(4.0 * u, 0.5 * u)], s);
+            p.line_segment([end, end + vec2(0.5 * u, -4.0 * u)], s);
+        }
+        Icon::ChevronRight => {
+            p.add(poly(&[at(9.0, 6.0), at(15.0, 12.0), at(9.0, 18.0)]));
+        }
+        Icon::ChevronDown => {
+            p.add(poly(&[at(6.0, 9.0), at(12.0, 15.0), at(18.0, 9.0)]));
+        }
+    }
+}
+
+/// A frameless icon button with hover background and optional "selected" indicator.
+pub fn button(ui: &mut Ui, icon: Icon, size: f32, selected: bool, tip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let vis = ui.visuals();
+    let mut color = if selected || resp.hovered() { vis.strong_text_color() } else { vis.text_color().gamma_multiply(0.6) };
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, vis.widgets.hovered.weak_bg_fill);
+    }
+    if selected {
+        color = vis.strong_text_color();
+    }
+    let pad = size * 0.2;
+    paint(ui.painter(), rect.shrink(pad), icon, color);
+    resp.on_hover_text(tip)
+}
+
+pub fn small(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
+    button(ui, icon, 22.0, false, tip)
+}
+
+#[allow(dead_code)]
+pub fn stroke_color(ui: &Ui) -> Color32 {
+    ui.visuals().text_color()
+}
+
+#[allow(dead_code)]
+pub fn _unused(_: egui::Context) {}
