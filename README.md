@@ -2,6 +2,8 @@
 
 A fast, native code editor written in Rust. No Electron, no web view: the whole UI is drawn with [egui](https://github.com/emilk/egui), and highlighting uses Sublime Text / TextMate grammars through [syntect](https://github.com/trishume/syntect) and bat's grammar collection ([two-face](https://github.com/CosmicHorrorDev/two-face)).
 
+This project is a test of Claude Code's Project System.
+
 ![Polyglot editing Rust](docs/screenshots/1-rust.png)
 
 ## Its own look
