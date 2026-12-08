@@ -1,14 +1,92 @@
 //! Polyglot — a fast native code editor written in Rust.
+//!
+//! Command line:
+//!   polyglot                open the last folder
+//!   polyglot .              open the current folder
+//!   polyglot path/to/dir    open a folder
+//!   polyglot file.py        open a file (created if it doesn't exist yet)
+//!   polyglot -w …           stay attached to the terminal until the window closes
 
 mod app;
 mod edit_ops;
+mod git;
 mod highlight;
 mod icons;
 mod terminal;
 mod workspace;
 
+use std::path::PathBuf;
+
+pub struct Start {
+    pub folder: Option<PathBuf>,
+    pub file: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<(Start, bool), String> {
+    let mut wait = false;
+    let mut target = None;
+    for a in std::env::args().skip(1) {
+        match a.as_str() {
+            "-w" | "--wait" => wait = true,
+            "-h" | "--help" => {
+                println!("Usage: polyglot [-w] [folder | file]\n  polyglot .          open the current folder\n  polyglot notes.md   open (or create) a file");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("polyglot {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            _ => target = Some(a),
+        }
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let Some(t) = target else { return Ok((Start { folder: None, file: None }, wait)) };
+    let wants_dir = t.ends_with('/') || t.ends_with(std::path::MAIN_SEPARATOR);
+    let path = cwd.join(&t);
+    if path.is_dir() {
+        return Ok((Start { folder: Some(path.canonicalize().unwrap_or(path)), file: None }, wait));
+    }
+    if !path.exists() {
+        if wants_dir {
+            std::fs::create_dir_all(&path).map_err(|e| format!("Could not create {}: {e}", path.display()))?;
+            return Ok((Start { folder: Some(path.canonicalize().unwrap_or(path)), file: None }, wait));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&path, "").map_err(|e| format!("Could not create {}: {e}", path.display()))?;
+    }
+    let file = path.canonicalize().unwrap_or(path);
+    // Open the folder you're standing in when the file is inside it, otherwise the file's own folder.
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    let folder = if file.starts_with(&cwd) { cwd } else { file.parent().map(PathBuf::from).unwrap_or(cwd) };
+    Ok((Start { folder: Some(folder), file: Some(file) }, wait))
+}
+
 fn main() -> eframe::Result {
-    let start = std::env::args().nth(1).map(std::path::PathBuf::from);
+    let (start, wait) = match parse_args() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("polyglot: {e}");
+            std::process::exit(1);
+        }
+    };
+    // Like `code .`: hand the window to a background process and give the terminal back.
+    if !wait && std::env::var_os("POLYGLOT_CHILD").is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("own path"));
+        if let Some(p) = start.file.as_ref().or(start.folder.as_ref()) {
+            cmd.arg(p);
+        }
+        cmd.env("POLYGLOT_CHILD", "1").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Polyglot")
