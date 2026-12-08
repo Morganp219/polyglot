@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::edit_ops::{self, Edit};
 use crate::icons::{self, Icon};
 use crate::highlight::{to_color, DocHighlight, Highlighting};
+use crate::git::{self, Kind, LineMark};
 use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspace};
 
 // ------------------------------------------------------------------ settings
@@ -62,6 +63,9 @@ pub struct Doc {
     cursor: (usize, usize),
     line_ending_crlf: bool,
     last_edit: f64,
+    /// Committed version of the file (for change markers), loaded lazily.
+    head: Option<Option<String>>,
+    marks: (u64, Vec<Option<LineMark>>),
 }
 impl Doc {
     fn dirty(&self) -> bool {
@@ -78,6 +82,7 @@ enum Cmd {
     PickTheme, PickLanguage, ZoomIn, ZoomOut, ZoomReset, ToggleWrap, ToggleAutoSave, ToggleComment,
     Indent, Outdent, MoveLineUp, MoveLineDown, DuplicateLine, DeleteLine, TabSize, IndentWithTabs,
     RefreshExplorer, NewFolder, ShowLanguages, Shortcuts, Quit,
+    ShowGit, GitCommit, GitPull, GitPush, GitRefresh, GitStageAll,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -93,6 +98,7 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::Palette, "Show All Commands", sc(CMD_SHIFT, Key::P)),
     (Cmd::FindInFiles, "Search: Find in Files", sc(CMD_SHIFT, Key::F)),
     (Cmd::ShowExplorer, "View: Show Explorer", sc(CMD_SHIFT, Key::E)),
+    (Cmd::ShowGit, "Git: Show Changes", sc(CMD_SHIFT, Key::G)),
     (Cmd::SaveAs, "File: Save As…", sc(CMD_SHIFT, Key::S)),
     (Cmd::DeleteLine, "Edit: Delete Line", sc(CMD_SHIFT, Key::K)),
     (Cmd::PrevTab, "View: Previous Editor", sc(CMD_SHIFT, Key::Tab)),
@@ -128,6 +134,11 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::NewFolder, "File: New Folder…", None),
     (Cmd::ShowLanguages, "Help: Supported Languages", None),
     (Cmd::Shortcuts, "Help: Keyboard Shortcuts", None),
+    (Cmd::GitCommit, "Git: Commit", None),
+    (Cmd::GitStageAll, "Git: Stage All Changes", None),
+    (Cmd::GitPull, "Git: Pull", None),
+    (Cmd::GitPush, "Git: Push", None),
+    (Cmd::GitRefresh, "Git: Refresh", None),
     (Cmd::Quit, "File: Quit", sc(CMD, Key::Q)),
 ];
 
@@ -176,6 +187,7 @@ struct Palette {
 enum Modal {
     Input { title: String, value: String, kind: InputKind, focus: bool },
     ConfirmDelete(PathBuf),
+    ConfirmDiscard(PathBuf),
     UnsavedClose(usize),
     UnsavedQuit,
     Message(String),
@@ -197,6 +209,19 @@ struct FindBar {
 enum SideView {
     Explorer,
     Search,
+    Git,
+}
+
+#[derive(Default)]
+struct GitPanel {
+    root: Option<PathBuf>,
+    checked_for: Option<PathBuf>,
+    status: Option<git::Status>,
+    rx: Option<std::sync::mpsc::Receiver<Result<git::Status, String>>>,
+    op: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>)>,
+    last: f64,
+    message: String,
+    error: Option<String>,
 }
 
 struct SearchPanel {
@@ -235,10 +260,11 @@ pub struct App {
     allow_quit: bool,
     pending_cmds: Vec<Cmd>,
     pending_open: Vec<PathBuf>,
+    git: GitPanel,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start: crate::Start) -> Self {
         install_fonts(&cc.egui_ctx);
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         let mut app = Self {
@@ -263,35 +289,31 @@ impl App {
             allow_quit: false,
             pending_cmds: vec![],
             pending_open: vec![],
+            git: GitPanel::default(),
         };
-        let start = start.or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir()));
-        // `polyglot new_file.py`: open the folder and start an unsaved file at that path, like other editors.
-        if let Some(p) = start.as_ref().filter(|p| !p.exists() && p.extension().is_some()) {
-            let p = std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.clone());
-            let dir = p.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-            app.open_folder(dir);
-            app.new_untitled();
-            let i = app.docs.len() - 1;
-            let d = &mut app.docs[i];
-            d.title = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            d.syntax = app.hl.detect(Some(&p), "");
-            d.path = Some(p);
-            d.saved = "\u{0}".into(); // mark as unsaved until the first save creates the file
-            return app;
-        }
-        match start {
-            Some(p) if p.is_file() => {
-                let dir = p.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-                app.open_folder(dir);
-                app.open_file(&p);
+        let folder = start.folder.clone().or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir())).or_else(|| std::env::current_dir().ok());
+        if let Some(f) = &start.file {
+            // Open the file first so the folder's README doesn't take the focus.
+            app.docs.clear();
+            if let Some(dir) = folder {
+                let mut ws = Workspace::open(dir.canonicalize().unwrap_or(dir.clone()));
+                ws.expanded.insert(ws.root.clone());
+                app.settings.last_folder = Some(ws.root.clone());
+                app.ws = Some(ws);
             }
-            Some(p) => app.open_folder(p),
-            None => {
-                if let Ok(cwd) = std::env::current_dir() {
-                    app.open_folder(cwd);
+            app.open_file(f);
+            if let Some(ws) = &mut app.ws {
+                let mut d = f.parent();
+                while let Some(p) = d {
+                    if !p.starts_with(&ws.root) { break; }
+                    ws.expanded.insert(p.to_path_buf());
+                    d = p.parent();
                 }
             }
+        } else if let Some(dir) = folder {
+            app.open_folder(dir);
         }
+        app.refresh_git();
         app
     }
 
@@ -304,6 +326,9 @@ impl App {
         self.ws = Some(ws);
         self.settings.last_folder = Some(dir.clone());
         self.search.results.clear();
+        self.git.checked_for = None;
+        self.git.rx = None;
+        self.refresh_git();
         // Open the README like most editors do on a fresh folder.
         if self.docs.is_empty() {
             if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -349,6 +374,8 @@ impl App {
             cursor: (1, 1),
             line_ending_crlf: crlf,
             last_edit: 0.0,
+            head: None,
+            marks: (0, vec![]),
         };
         self.next_id += 1;
         let at = self.active.map(|a| a + 1).unwrap_or(self.docs.len());
@@ -375,6 +402,8 @@ impl App {
             cursor: (1, 1),
             line_ending_crlf: false,
             last_edit: 0.0,
+            head: None,
+            marks: (0, vec![]),
         });
         self.next_id += 1;
         self.active = Some(self.docs.len() - 1);
@@ -403,6 +432,7 @@ impl App {
         match std::fs::write(&path, out) {
             Ok(()) => {
                 d.saved = d.text.clone();
+                self.git.last = 0.0;
                 if need_path {
                     if let Some(ws) = &mut self.ws {
                         ws.refresh();
@@ -589,6 +619,284 @@ impl App {
                 }
             }
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::ShowGit => {
+                self.settings.show_sidebar = true;
+                self.side = SideView::Git;
+                self.git.last = 0.0;
+            }
+            Cmd::GitCommit => self.git_commit(),
+            Cmd::GitStageAll => self.git_op("Stage all", &["add", "-A"]),
+            Cmd::GitPull => self.git_op("Pull", &["pull", "--ff-only"]),
+            Cmd::GitPush => {
+                let has_upstream = self.git.status.as_ref().map(|s| s.upstream.is_some()).unwrap_or(true);
+                if has_upstream {
+                    self.git_op("Push", &["push"]);
+                } else {
+                    let b = self.git.status.as_ref().map(|s| s.branch.clone()).unwrap_or_else(|| "main".into());
+                    self.git_op("Push", &["push", "-u", "origin", &b]);
+                }
+            }
+            Cmd::GitRefresh => self.refresh_git(),
+        }
+    }
+
+    /// Find the repository for the open folder (once per folder) and start a status refresh.
+    pub fn refresh_git(&mut self) {
+        let Some(ws) = &self.ws else { return };
+        if self.git.checked_for.as_ref() != Some(&ws.root) {
+            self.git.checked_for = Some(ws.root.clone());
+            self.git.root = git::discover(&ws.root);
+            self.git.status = None;
+            for d in &mut self.docs {
+                d.head = None;
+            }
+        }
+        if let (Some(root), None) = (&self.git.root, &self.git.rx) {
+            self.git.rx = Some(git::status_async(root.clone()));
+        }
+    }
+
+    fn git_op(&mut self, name: &str, args: &[&str]) {
+        let Some(root) = self.git.root.clone() else {
+            self.notify("This folder isn't a Git repository");
+            return;
+        };
+        if self.git.op.is_some() {
+            self.notify("Git is busy, try again in a moment");
+            return;
+        }
+        self.git.error = None;
+        self.git.op = Some((name.to_string(), git::run_async(root, args.iter().map(|a| a.to_string()).collect())));
+    }
+
+    fn git_commit(&mut self) {
+        let msg = self.git.message.trim().to_string();
+        if msg.is_empty() {
+            self.git.error = Some("Write a commit message first".into());
+            self.settings.show_sidebar = true;
+            self.side = SideView::Git;
+            return;
+        }
+        // Save open files so the commit includes what's on screen.
+        for i in 0..self.docs.len() {
+            if self.docs[i].dirty() && self.docs[i].path.is_some() {
+                self.save(i, false);
+            }
+        }
+        let staged = self.git.status.as_ref().map(|s| s.changes.iter().any(|c| c.staged.is_some())).unwrap_or(false);
+        let Some(root) = self.git.root.clone() else { return };
+        if !staged {
+            // Nothing staged: commit everything, like VS Code's "smart commit".
+            if let Err(e) = git::git(&root, &["add", "-A"]) {
+                self.git.error = Some(e);
+                return;
+            }
+        }
+        self.git_op("Commit", &["commit", "-q", "-m", &msg]);
+    }
+
+    fn poll_git(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if let Some(rx) = &self.git.rx {
+            if let Ok(r) = rx.try_recv() {
+                self.git.rx = None;
+                self.git.last = now;
+                match r {
+                    Ok(st) => self.git.status = Some(st),
+                    Err(e) => self.git.error = Some(e),
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        if let Some((name, rx)) = &self.git.op {
+            if let Ok(r) = rx.try_recv() {
+                let name = name.clone();
+                self.git.op = None;
+                match r {
+                    Ok(_) => {
+                        if name == "Commit" {
+                            self.git.message.clear();
+                            for d in &mut self.docs {
+                                d.head = None; // committed text changed
+                            }
+                        }
+                        if name != "Stage" && name != "Unstage" && name != "Stage all" {
+                            self.notify(format!("{name} done"));
+                        }
+                    }
+                    Err(e) => self.git.error = Some(format!("{name} failed: {e}")),
+                }
+                self.git.last = 0.0;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        // Periodic refresh so changes made in a terminal show up too.
+        if self.git.root.is_some() && self.git.rx.is_none() && now - self.git.last > 3.0 {
+            self.git.last = now;
+            self.refresh_git();
+        }
+        if self.git.root.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(3));
+        }
+    }
+
+    fn git_ui(&mut self, ui: &mut Ui, accent: Color32) {
+        let Some(root) = self.git.root.clone() else {
+            ui.add_space(10.0);
+            ui.label("This folder isn't a Git repository yet.");
+            ui.add_space(8.0);
+            if ui.button("Initialize repository").clicked() {
+                if let Some(ws) = &self.ws {
+                    match git::git(&ws.root, &["init", "-q"]) {
+                        Ok(_) => {
+                            self.git.checked_for = None;
+                            self.refresh_git();
+                        }
+                        Err(e) => self.git.error = Some(e),
+                    }
+                }
+            }
+            if let Some(e) = &self.git.error {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            return;
+        };
+        let st = self.git.status.clone();
+        let busy = self.git.op.as_ref().map(|(n, _)| n.clone());
+        // Branch + sync
+        ui.horizontal(|ui| {
+            icons::paint(ui.painter(), egui::Rect::from_center_size(ui.cursor().min + Vec2::new(8.0, 10.0), Vec2::splat(15.0)), Icon::Branch, accent);
+            ui.add_space(20.0);
+            let b = st.as_ref().map(|s| s.branch.clone()).unwrap_or_else(|| "…".into());
+            ui.label(RichText::new(b).strong());
+            if let Some(s) = &st {
+                if s.ahead > 0 || s.behind > 0 {
+                    ui.label(RichText::new(format!("↑{} ↓{}", s.ahead, s.behind)).small().weak());
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::small(ui, Icon::Refresh, "Refresh").clicked() {
+                    self.pending_cmds.push(Cmd::GitRefresh);
+                }
+                if ui.small_button("Push").on_hover_text("git push").clicked() {
+                    self.pending_cmds.push(Cmd::GitPush);
+                }
+                if ui.small_button("Pull").on_hover_text("git pull --ff-only").clicked() {
+                    self.pending_cmds.push(Cmd::GitPull);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        // Commit box
+        let te = ui.add(TextEdit::multiline(&mut self.git.message).hint_text("Message (Ctrl+Enter to commit)").desired_rows(2).desired_width(f32::INFINITY));
+        if te.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+            self.pending_cmds.push(Cmd::GitCommit);
+        }
+        let staged_n = st.as_ref().map(|s| s.changes.iter().filter(|c| c.staged.is_some()).count()).unwrap_or(0);
+        let total = st.as_ref().map(|s| s.changes.len()).unwrap_or(0);
+        let label = if let Some(b) = &busy { format!("{b}…") } else if staged_n > 0 { format!("Commit {staged_n} staged") } else if total > 0 { format!("Commit all {total} changes") } else { "Nothing to commit".into() };
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+        let enabled = busy.is_none() && total > 0;
+        ui.painter().rect_filled(rect, 8.0, if enabled { if resp.hovered() { accent } else { accent.gamma_multiply(0.85) } } else { ui.visuals().faint_bg_color });
+        let txt = if enabled { Color32::from_gray(18) } else { ui.visuals().text_color().gamma_multiply(0.5) };
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(13.0), txt);
+        if enabled && resp.clicked() {
+            self.pending_cmds.push(Cmd::GitCommit);
+        }
+        if let Some(e) = &self.git.error {
+            ui.add_space(4.0);
+            ui.colored_label(ui.visuals().error_fg_color, RichText::new(e).small());
+        }
+        ui.add_space(8.0);
+        let Some(st) = st else {
+            ui.weak("Reading status…");
+            return;
+        };
+        if st.changes.is_empty() {
+            ui.weak("No changes. Everything is committed.");
+            return;
+        }
+        let mut action: Option<(&'static str, PathBuf)> = None;
+        let mut open = None;
+        ScrollArea::vertical().auto_shrink(false).id_salt("git-changes").show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for staged in [true, false] {
+                let list: Vec<&git::Change> = st.changes.iter().filter(|c| if staged { c.staged.is_some() } else { c.unstaged.is_some() }).collect();
+                if list.is_empty() {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} ({})", if staged { "Staged" } else { "Changes" }, list.len())).size(11.5).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if staged {
+                            if ui.small_button("Unstage all").clicked() {
+                                action = Some(("unstage-all", root.clone()));
+                            }
+                        } else if ui.small_button("Stage all").clicked() {
+                            action = Some(("stage-all", root.clone()));
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                for c in list {
+                    let kind = if staged { c.staged.unwrap() } else { c.unstaged.unwrap() };
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+                    let vis = ui.visuals();
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 6.0, vis.widgets.hovered.weak_bg_fill);
+                    }
+                    let name = c.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let dir = c.rel.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+                    let col = kind_color(kind);
+                    let mut job = LayoutJob::default();
+                    job.append(&name, 0.0, TextFormat::simple(FontId::proportional(13.0), if kind == Kind::Deleted { vis.text_color().gamma_multiply(0.6) } else { vis.text_color() }));
+                    job.append(&dir, 8.0, TextFormat::simple(FontId::proportional(11.5), vis.text_color().gamma_multiply(0.5)));
+                    job.wrap.max_width = rect.width() - 80.0;
+                    job.wrap.max_rows = 1;
+                    let g = ui.painter().layout_job(job);
+                    ui.painter().galley(rect.left_center() + Vec2::new(6.0, -g.size().y / 2.0), g, vis.text_color());
+                    ui.painter().text(rect.right_center() - Vec2::new(8.0, 0.0), egui::Align2::RIGHT_CENTER, kind.letter(), FontId::monospace(12.0), col);
+                    // Hover actions
+                    if resp.hovered() || ui.rect_contains_pointer(rect) {
+                        let b1 = egui::Rect::from_center_size(rect.right_center() - Vec2::new(30.0, 0.0), Vec2::splat(20.0));
+                        let b2 = egui::Rect::from_center_size(rect.right_center() - Vec2::new(52.0, 0.0), Vec2::splat(20.0));
+                        let r1 = ui.interact(b1, Id::new(("git-act", &c.rel, staged, 1)), Sense::click());
+                        ui.painter().rect_filled(b1, 5.0, if r1.hovered() { accent.gamma_multiply(0.3) } else { vis.faint_bg_color });
+                        ui.painter().text(b1.center(), egui::Align2::CENTER_CENTER, if staged { "−" } else { "+" }, FontId::proportional(15.0), vis.strong_text_color());
+                        if r1.on_hover_text(if staged { "Unstage" } else { "Stage" }).clicked() {
+                            action = Some((if staged { "unstage" } else { "stage" }, c.path.clone()));
+                        } else if !staged {
+                            let r2 = ui.interact(b2, Id::new(("git-act", &c.rel, staged, 2)), Sense::click());
+                            ui.painter().rect_filled(b2, 5.0, if r2.hovered() { Color32::from_rgb(200, 80, 80).gamma_multiply(0.4) } else { vis.faint_bg_color });
+                            ui.painter().text(b2.center(), egui::Align2::CENTER_CENTER, "↺", FontId::proportional(13.0), vis.strong_text_color());
+                            if r2.on_hover_text("Discard changes").clicked() {
+                                action = Some(("discard", c.path.clone()));
+                            } else if resp.clicked() {
+                                open = Some(c.path.clone());
+                            }
+                        } else if resp.clicked() {
+                            open = Some(c.path.clone());
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+            }
+        });
+        if let Some(p) = open.filter(|p| p.is_file()) {
+            self.open_file(&p);
+        }
+        if let Some((what, path)) = action {
+            let rel = path.strip_prefix(&root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+            match what {
+                "stage" => self.git_op("Stage", &["add", "--", &rel]),
+                "unstage" => self.git_op("Unstage", &["restore", "--staged", "--", &rel]),
+                "stage-all" => self.git_op("Stage all", &["add", "-A"]),
+                "unstage-all" => self.git_op("Unstage", &["reset", "-q"]),
+                "discard" => self.modal = Some(Modal::ConfirmDiscard(path)),
+                _ => {}
+            }
         }
     }
 
@@ -961,6 +1269,7 @@ impl App {
             });
         });
         let dirty: Vec<PathBuf> = self.docs.iter().filter(|d| d.dirty()).filter_map(|d| d.path.clone()).collect();
+        let git_marks = self.git.status.as_ref().map(|s| s.by_path.clone()).unwrap_or_default();
         let active_path = self.active.and_then(|i| self.docs[i].path.clone());
         let mut open = None;
         let mut toggle = None;
@@ -1012,8 +1321,16 @@ impl App {
                 }
                 let is_dirty = dirty.contains(&e.path);
                 let name = if is_dirty { format!("{} ●", e.name) } else { e.name.clone() };
-                let color = if e.name.starts_with('.') { fg.gamma_multiply(0.65) } else { fg };
+                let gk = git_marks.get(&e.path).copied();
+                let color = match gk { Some(k) => kind_color(k), None if e.name.starts_with('.') => fg.gamma_multiply(0.65), None => fg };
                 ui.painter().text(egui::pos2(x + 18.0, rect.center().y), egui::Align2::LEFT_CENTER, name, FontId::proportional(13.0), color);
+                if let Some(k) = gk {
+                    if e.is_dir {
+                        ui.painter().circle_filled(egui::pos2(rect.right() - 12.0, rect.center().y), 3.0, kind_color(k).gamma_multiply(0.8));
+                    } else {
+                        ui.painter().text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, k.letter(), FontId::monospace(11.5), kind_color(k));
+                    }
+                }
                 if resp.clicked() {
                     self.selected = Some(e.path.clone());
                     if e.is_dir { toggle = Some(e.path.clone()) } else { open = Some(e.path.clone()) }
@@ -1358,6 +1675,7 @@ impl App {
         let fg = theme.settings.foreground.map(to_color).unwrap_or(ui.visuals().text_color());
         let unit = self.indent_unit();
         let settings = self.settings.clone();
+        let git_root = self.git.root.clone();
         let hl = &self.hl;
         let d = &mut self.docs[i];
         let font = FontId::monospace(settings.font_size);
@@ -1388,6 +1706,24 @@ impl App {
             }
         }
 
+        // Git change markers against the last commit
+        if let (Some(root), Some(path)) = (&git_root, &d.path) {
+            if d.head.is_none() {
+                d.head = Some(git::head_text(root, path));
+            }
+        }
+        let marks: Vec<Option<LineMark>> = match &d.head {
+            Some(Some(head)) if d.text.len() < 2_000_000 => {
+                let h = { use std::hash::{Hash, Hasher}; let mut s = std::collections::hash_map::DefaultHasher::new(); d.text.hash(&mut s); s.finish() };
+                if d.marks.0 != h {
+                    d.marks = (h, git::line_marks(head, &d.text));
+                }
+                d.marks.1.clone()
+            }
+            // Tracked repo but file not in HEAD: everything is new
+            Some(None) if git_root.is_some() && d.path.is_some() => vec![Some(LineMark::Added); line_count],
+            _ => vec![],
+        };
         let prev_len = d.text.len();
         let mut scroll = ScrollArea::both().id_salt(d.id.with("scroll")).auto_shrink(false);
         if let Some(line) = scroll_to {
@@ -1423,6 +1759,17 @@ impl App {
                         let y = gutter_rect.top() + 2.0 + ln as f32 * row_h;
                         let color = if ln + 1 == cursor_line { accent } else { gutter_fg.gamma_multiply(0.8) };
                         ui.painter().text(egui::pos2(gutter_rect.right() - 16.0, y), egui::Align2::RIGHT_TOP, (ln + 1).to_string(), font.clone(), color);
+                        if let Some(Some(m)) = marks.get(ln) {
+                            let x = gutter_rect.right() - 7.0;
+                            match m {
+                                LineMark::Added => { ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(3.0, row_h)), 1.0, kind_color(Kind::Added)); }
+                                LineMark::Modified => { ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(3.0, row_h)), 1.0, kind_color(Kind::Modified)); }
+                                LineMark::DeletedAbove => {
+                                    let c = kind_color(Kind::Deleted);
+                                    ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(x - 1.0, y - 4.0), egui::pos2(x + 5.0, y), egui::pos2(x - 1.0, y + 4.0)], c, egui::Stroke::NONE));
+                                }
+                            }
+                        }
                     }
                 }
                 let _ = text_left;
@@ -1594,6 +1941,14 @@ impl App {
                         if ui.button("Cancel").clicked() { done = Some(false) }
                     });
                 }
+                Modal::ConfirmDiscard(p) => {
+                    ui.label(format!("Discard your changes to \"{}\"? This can't be undone.", p.file_name().unwrap_or_default().to_string_lossy()));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Discard").clicked() { done = Some(true) }
+                        if ui.button("Cancel").clicked() { done = Some(false) }
+                    });
+                }
                 Modal::UnsavedClose(i) => {
                     let name = self.docs.get(*i).map(|d| d.title.clone()).unwrap_or_default();
                     ui.label(format!("Do you want to save the changes you made to {name}?"));
@@ -1690,6 +2045,31 @@ impl App {
                     Err(e) => self.modal = Some(Modal::Message(format!("Could not delete: {e}"))),
                 }
             }
+            Modal::ConfirmDiscard(p) => {
+                if let Some(root) = self.git.root.clone() {
+                    let rel = p.strip_prefix(&root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+                    let untracked = self.git.status.as_ref().and_then(|s| s.changes.iter().find(|c| c.path == p)).map(|c| c.unstaged == Some(Kind::Untracked)).unwrap_or(false);
+                    let r = if untracked { std::fs::remove_file(&p).map(|_| String::new()).map_err(|e| e.to_string()) } else { git::git(&root, &["checkout", "--", &rel]) };
+                    match r {
+                        Ok(_) => {
+                            // Reload the open buffer from disk
+                            if let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&p)) {
+                                if untracked {
+                                    self.close_doc(i, true);
+                                } else if let Ok(t) = std::fs::read_to_string(&p) {
+                                    self.docs[i].text = t.clone();
+                                    self.docs[i].saved = t;
+                                }
+                            }
+                            if let Some(ws) = &mut self.ws {
+                                ws.refresh();
+                            }
+                            self.git.last = 0.0;
+                        }
+                        Err(e) => self.git.error = Some(e),
+                    }
+                }
+            }
             Modal::UnsavedClose(i) => {
                 if discard || self.save(i, false) {
                     self.close_doc(i, true);
@@ -1772,6 +2152,15 @@ impl App {
         let mut style = (*ctx.global_style()).clone();
         style.visuals = v;
         ctx.set_global_style(style);
+    }
+}
+
+fn kind_color(k: Kind) -> Color32 {
+    match k {
+        Kind::Added | Kind::Untracked => Color32::from_rgb(115, 201, 145),
+        Kind::Modified | Kind::Renamed => Color32::from_rgb(226, 192, 112),
+        Kind::Deleted => Color32::from_rgb(232, 110, 110),
+        Kind::Conflict => Color32::from_rgb(235, 120, 200),
     }
 }
 
@@ -1871,6 +2260,7 @@ impl eframe::App for App {
         }
 
         self.handle_shortcuts(&ctx);
+        self.poll_git(&ctx);
 
         let title = match self.active {
             Some(i) => format!("{}{} — {} — Polyglot", if self.docs[i].dirty() { "● " } else { "" }, self.docs[i].title, self.ws.as_ref().map(|w| w.name()).unwrap_or_default()),
@@ -1894,6 +2284,19 @@ impl eframe::App for App {
                     let r = ui.add(egui::Label::new(RichText::new(ws.name()).size(13.0)).sense(Sense::click())).on_hover_text(ws.root.display().to_string());
                     if r.clicked() {
                         self.pending_cmds.push(Cmd::OpenFolder);
+                    }
+                }
+                if let Some(st) = &self.git.status {
+                    let n = st.changes.len();
+                    let text = format!("{}{}", st.branch, if n > 0 { format!("  ·  {n}") } else { String::new() });
+                    let font = FontId::proportional(12.0);
+                    let tw = ui.painter().layout_no_wrap(text.clone(), font.clone(), Color32::WHITE).size().x;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 34.0, 24.0), Sense::click());
+                    ui.painter().rect_filled(rect, 12.0, if resp.hovered() { card.lerp_to_gamma(accent, 0.15) } else { card });
+                    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.left_center() + Vec2::new(14.0, 0.0), Vec2::splat(14.0)), Icon::Branch, accent);
+                    ui.painter().text(rect.left_center() + Vec2::new(25.0, 0.0), egui::Align2::LEFT_CENTER, text, font, ui.visuals().text_color());
+                    if resp.on_hover_text("Git changes (Ctrl+Shift+G)").clicked() {
+                        self.pending_cmds.push(Cmd::ShowGit);
                     }
                 }
                 // Search pill, centered in the window
@@ -1934,6 +2337,10 @@ impl eframe::App for App {
                         item(ui, "Go to Line…", Cmd::GotoLine);
                         item(ui, "Toggle Comment", Cmd::ToggleComment);
                         ui.separator();
+                        item(ui, "Git: Commit", Cmd::GitCommit);
+                        item(ui, "Git: Pull", Cmd::GitPull);
+                        item(ui, "Git: Push", Cmd::GitPush);
+                        ui.separator();
                         item(ui, "Language Mode…", Cmd::PickLanguage);
                         item(ui, "Word Wrap", Cmd::ToggleWrap);
                         item(ui, "Auto Save", Cmd::ToggleAutoSave);
@@ -1948,6 +2355,10 @@ impl eframe::App for App {
                     });
                     if icons::button(ui, Icon::Palette, 30.0, false, "Color theme").clicked() {
                         self.pending_cmds.push(Cmd::PickTheme);
+                    }
+                    let on = self.settings.show_sidebar && self.side == SideView::Git;
+                    if icons::button(ui, Icon::Branch, 30.0, on, "Git").clicked() {
+                        if on { self.settings.show_sidebar = false } else { self.pending_cmds.push(Cmd::ShowGit) }
                     }
                     let on = self.settings.show_sidebar && self.side == SideView::Search;
                     if icons::button(ui, Icon::Search, 30.0, on, "Search in files").clicked() {
@@ -1972,8 +2383,10 @@ impl eframe::App for App {
                         // Segmented switch
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let w = ((ui.available_width() - 4.0) / 2.0).floor();
-                            for (label, view) in [("Files", SideView::Explorer), ("Search", SideView::Search)] {
+                            let w = ((ui.available_width() - 8.0) / 3.0).floor();
+                            let n = self.git.status.as_ref().map(|s| s.changes.len()).unwrap_or(0);
+                            let git_label = if n > 0 { format!("Git · {n}") } else { "Git".to_string() };
+                            for (label, view) in [("Files".to_string(), SideView::Explorer), ("Search".to_string(), SideView::Search), (git_label, SideView::Git)] {
                                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
                                 let on = self.side == view;
                                 if on {
@@ -1993,6 +2406,7 @@ impl eframe::App for App {
                         match self.side {
                             SideView::Explorer => self.explorer_ui(ui),
                             SideView::Search => self.search_ui(ui),
+                            SideView::Git => self.git_ui(ui, accent),
                         }
                     });
                 });
