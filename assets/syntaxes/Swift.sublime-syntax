@@ -1,0 +1,284 @@
+%YAML 1.2
+---
+# Swift grammar bundled with Polyglot (replaces the much sparser one in bat's set).
+# Written for Polyglot, MIT licensed like the rest of the project.
+name: Swift
+file_extensions: [swift, swiftinterface]
+scope: source.swift
+
+variables:
+  ident: '(?:[A-Za-z_][A-Za-z0-9_]*|`[^`]+`)'
+  type_ident: '(?:[A-Z][A-Za-z0-9_]*)'
+  op_chars: '[-/=+!*%<>&|^~?]'
+
+contexts:
+  main:
+    - include: comments
+    - include: attributes
+    - include: strings
+    - include: numbers
+    - include: declarations
+    - include: keywords
+    - include: types
+    - include: calls
+    - include: operators
+    - include: punctuation
+
+  # ── comments ──────────────────────────────────────────────
+  comments:
+    - match: '///?'
+      scope: punctuation.definition.comment.swift
+      push:
+        - meta_scope: comment.line.double-slash.swift
+        - match: '\b(?:TODO|FIXME|NOTE|MARK|HACK|XXX)\b'
+          scope: comment.line.double-slash.swift markup.bold
+        - match: '$\n?'
+          pop: true
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin.swift
+      push: block-comment
+  block-comment:
+    - meta_scope: comment.block.swift
+    - match: '/\*'
+      push: block-comment
+    - match: '\*/'
+      scope: punctuation.definition.comment.end.swift
+      pop: true
+
+  # ── attributes and compiler directives ───────────────────
+  attributes:
+    - match: '(@)({{ident}})'
+      captures:
+        0: storage.modifier.attribute.swift
+        1: punctuation.definition.attribute.swift
+    - match: '^\s*(#)(if|elseif|else|endif|sourceLocation|warning|error)\b'
+      captures:
+        0: keyword.other.preprocessor.swift
+        1: punctuation.definition.preprocessor.swift
+    - match: '#(available|unavailable|selector|keyPath|file|fileID|filePath|line|column|function|dsohandle|colorLiteral|imageLiteral|fileLiteral|externalMacro|isolation|Preview|Predicate|expect|require|[A-Za-z_]\w*)\b'
+      scope: support.function.builtin.swift
+
+  # ── strings ───────────────────────────────────────────────
+  strings:
+    - match: '(#*)"""'
+      scope: punctuation.definition.string.begin.swift
+      push:
+        - meta_scope: string.quoted.triple.swift
+        - match: '"""\1'
+          scope: punctuation.definition.string.end.swift
+          pop: true
+        - include: string-escapes
+    - match: '(#+)"'
+      scope: punctuation.definition.string.begin.swift
+      push:
+        - meta_scope: string.quoted.double.raw.swift
+        - match: '"\1'
+          scope: punctuation.definition.string.end.swift
+          pop: true
+        - match: '\\#+\('
+          scope: punctuation.section.interpolation.begin.swift
+          push: interpolation
+    - match: '"'
+      scope: punctuation.definition.string.begin.swift
+      push:
+        - meta_scope: string.quoted.double.swift
+        - match: '"'
+          scope: punctuation.definition.string.end.swift
+          pop: true
+        - match: '\n'
+          scope: invalid.illegal.unclosed-string.swift
+          pop: true
+        - include: string-escapes
+  string-escapes:
+    - match: '\\\('
+      scope: punctuation.section.interpolation.begin.swift
+      push: interpolation
+    - match: '\\(?:[0\\tnr"'']|u\{[0-9A-Fa-f]{1,8}\})'
+      scope: constant.character.escape.swift
+    - match: '\\.'
+      scope: invalid.illegal.escape.swift
+  interpolation:
+    - clear_scopes: 1
+    - meta_scope: meta.interpolation.swift
+    - match: '\)'
+      scope: punctuation.section.interpolation.end.swift
+      pop: true
+    - match: '\('
+      push: nested-parens
+    - include: main
+  nested-parens:
+    - match: '\)'
+      pop: true
+    - match: '\('
+      push: nested-parens
+    - include: main
+
+  numbers:
+    - match: '\b0x[0-9A-Fa-f_]+(?:\.[0-9A-Fa-f_]+)?(?:[pP][-+]?[0-9_]+)?\b'
+      scope: constant.numeric.hex.swift
+    - match: '\b0b[01_]+\b'
+      scope: constant.numeric.binary.swift
+    - match: '\b0o[0-7_]+\b'
+      scope: constant.numeric.octal.swift
+    - match: '\b[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][-+]?[0-9_]+)?\b'
+      scope: constant.numeric.swift
+
+  # ── declarations ──────────────────────────────────────────
+  declarations:
+    - match: '\b(import)\s+(?:(typealias|struct|class|enum|protocol|let|var|func)\s+)?([\w.]+)'
+      captures:
+        1: keyword.control.import.swift
+        2: storage.type.swift
+        3: entity.name.namespace.swift
+    - match: '\b(func)\s+({{ident}}|{{op_chars}}+|\.{{op_chars}}*)'
+      captures:
+        1: storage.type.function.swift
+        2: entity.name.function.swift
+      push: signature
+    - match: '\b(init|deinit|subscript)\b([?!])?'
+      captures:
+        1: storage.type.function.swift
+        2: keyword.operator.swift
+      push: signature
+    - match: '\b(macro)\s+({{ident}})'
+      captures:
+        1: storage.type.function.swift
+        2: entity.name.function.swift
+      push: signature
+    - match: '\b(class|struct|enum|protocol|actor|extension)\s+({{ident}}(?:\.{{ident}})*)'
+      captures:
+        1: storage.type.swift
+        2: entity.name.type.swift
+    - match: '\b(typealias|associatedtype)\s+({{ident}})'
+      captures:
+        1: storage.type.swift
+        2: entity.name.type.swift
+    - match: '\b(precedencegroup)\s+({{ident}})'
+      captures:
+        1: storage.type.swift
+        2: entity.name.type.swift
+    - match: '\b(operator)\s+({{op_chars}}+|\.{{op_chars}}*)'
+      captures:
+        1: storage.type.swift
+        2: entity.name.function.swift
+    - match: '\b(case)\s+(?!let\b|var\b)({{ident}})(?=\s*(?:[=,(\n]|$))'
+      captures:
+        1: keyword.control.swift
+        2: variable.other.enummember.swift
+    - match: '\b(let|var)\s+({{ident}})(?=\s*(?:[:=,\n]|$))'
+      captures:
+        1: storage.type.swift
+        2: variable.other.declaration.swift
+    - match: '\b(let|var)\b'
+      scope: storage.type.swift
+
+  signature:
+    - meta_scope: meta.function.swift
+    - match: '(?=[{}])'
+      pop: true
+    - match: '<'
+      scope: punctuation.definition.generic.begin.swift
+      push: generic-params
+    - match: '\('
+      scope: punctuation.section.parameters.begin.swift
+      set: [signature-rest, parameters]
+    - match: '(?=\S)'
+      pop: true
+  signature-rest:
+    - meta_scope: meta.function.swift
+    - match: '(?=[{}])|(?=\n\s*\n)'
+      pop: true
+    - match: '->'
+      scope: keyword.operator.arrow.swift
+    - include: main
+  generic-params:
+    - match: '>'
+      scope: punctuation.definition.generic.end.swift
+      pop: true
+    - include: main
+  parameters:
+    - meta_scope: meta.parameters.swift
+    - match: '\)'
+      scope: punctuation.section.parameters.end.swift
+      pop: true
+    - match: '({{ident}})(?:\s+({{ident}}))?\s*(:)(?!:)'
+      captures:
+        1: variable.parameter.swift
+        2: variable.parameter.swift
+        3: punctuation.separator.swift
+    - match: '\('
+      push: nested-parens
+    - include: main
+
+  # ── keywords ──────────────────────────────────────────────
+  keywords:
+    - match: '\b(try|as)([?!])'
+      captures:
+        1: keyword.control.swift
+        2: keyword.operator.swift
+    - match: '\b(?:if|else|guard|switch|case|default|for|in|while|repeat|return|break|continue|fallthrough|throw|throws|rethrows|try|catch|do|defer|where|async|await|yield|discard|then)\b'
+      scope: keyword.control.swift
+    - match: '\b(?:is|as)\b'
+      scope: keyword.operator.type.swift
+    - match: '\b(?:public|private|fileprivate|internal|open|package|static|class|final|override|mutating|nonmutating|lazy|weak|unowned|required|convenience|dynamic|indirect|inout|some|any|optional|nonisolated|isolated|consuming|borrowing|consume|copy|sending|each|repeat|prefix|postfix|infix|distributed|unsafe)\b'
+      scope: storage.modifier.swift
+    - match: '\b(?:get|set|willSet|didSet|_modify|_read|unsafeAddress|unsafeMutableAddress)\b(?=\s*(?:\{|\}|$|\())'
+      scope: keyword.other.accessor.swift
+    - match: '(?<=\()set(?=\))'
+      scope: keyword.other.accessor.swift
+    - match: '\b(?:true|false|nil)\b'
+      scope: constant.language.swift
+    - match: '\b(?:self|Self|super)\b'
+      scope: variable.language.swift
+    - match: '\$[0-9]+\b|\$[A-Za-z_]\w*'
+      scope: variable.language.closure-parameter.swift
+    - match: '\b_\b'
+      scope: variable.language.wildcard.swift
+
+  # ── types ─────────────────────────────────────────────────
+  types:
+    - match: '\b(?:Int(?:8|16|32|64|128)?|UInt(?:8|16|32|64|128)?|Float(?:16|32|64|80)?|Double|CGFloat|Bool|String|Substring|Character|Void|Never|Any|AnyObject|AnyClass|Optional|Array|Dictionary|Set|Result|Error|Range|ClosedRange|Sequence|Collection|Equatable|Hashable|Comparable|Codable|Encodable|Decodable|Identifiable|Sendable|CustomStringConvertible|Data|Date|URL|UUID|Task|MainActor)\b'
+      scope: support.type.swift
+    - match: '\b{{type_ident}}\b'
+      scope: support.type.swift
+
+  # ── calls ─────────────────────────────────────────────────
+  calls:
+    - match: '(\.)({{ident}})(?=\s*(?:\(|\{|<[^<>]*>\s*\())'
+      captures:
+        1: punctuation.accessor.swift
+        2: variable.function.swift
+    - match: '{{ident}}(?=\s*(?:\(|<[^<>=]*>\s*\())'
+      scope: variable.function.swift
+    - match: '(\.)(self|Type|Protocol|init)\b'
+      captures:
+        1: punctuation.accessor.swift
+        2: variable.language.swift
+    - match: '(\.)({{ident}})'
+      captures:
+        1: punctuation.accessor.swift
+        2: variable.other.member.swift
+
+  operators:
+    - match: '->'
+      scope: keyword.operator.arrow.swift
+    - match: '\.\.\.|\.\.<'
+      scope: keyword.operator.range.swift
+    - match: '\\(?=\.)'
+      scope: keyword.operator.key-path.swift
+    - match: '{{op_chars}}+'
+      scope: keyword.operator.swift
+
+  punctuation:
+    - match: '[,;]'
+      scope: punctuation.separator.swift
+    - match: '\.'
+      scope: punctuation.accessor.swift
+    - match: ':'
+      scope: punctuation.separator.type.swift
+    - match: '[{}]'
+      scope: punctuation.section.block.swift
+    - match: '[()]'
+      scope: punctuation.section.group.swift
+    - match: '[\[\]]'
+      scope: punctuation.section.brackets.swift
