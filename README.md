@@ -19,6 +19,8 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **Quick open** (`Ctrl+P`) with fuzzy matching, **command palette** (`Ctrl+Shift+P`), **go to line** (`Ctrl+G`).
 - **Editing helpers**: auto-indent, Tab / Shift+Tab block indent, toggle comment for each language, move / duplicate / delete lines, find in file.
 - Incremental highlighting: only lines from the first edit onward are re-parsed, so large files stay smooth.
+- Consistent colors even where a grammar is sparse: identifiers a grammar leaves unscoped get the theme's call, type or constant color (`name(`, `CamelCase`, `ALL_CAPS`, the name after `fn`/`def`/`class`). Off for shells and config formats, where those guesses would be wrong.
+- Polyglot's own grammars live in `assets/syntaxes` and replace bat's version of the same language (Swift so far). `build.rs` bakes them into the binary.
 - Auto save, word wrap, zoom, CRLF preserved on save, settings remembered between runs.
 
 ## Build and run
