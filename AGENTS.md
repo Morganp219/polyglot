@@ -27,6 +27,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/workspace.rs` — folder tree, file index, background search
 - `src/edit_ops.rs` — pure text operations, unit tested
 - `src/icons.rs` — vector icons drawn with the painter
+- `src/minimap.rs` — minimap beside the editor (draws only visible lines; line tops come from the editor's own layout)
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 
 ## Build, test, run

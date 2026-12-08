@@ -47,6 +47,19 @@ pub struct DocHighlight {
     job: Option<LayoutJob>,
 }
 
+impl DocHighlight {
+    /// Changes whenever the laid-out text, syntax, theme or font changes.
+    pub fn version(&self) -> u64 {
+        self.job_key
+    }
+
+    /// Colored runs of one line as (byte length, color), from the last layout.
+    /// Empty when the line has not been highlighted (e.g. very large files).
+    pub fn line_spans(&self, line: usize) -> impl Iterator<Item = (usize, Color32)> + '_ {
+        self.lines.get(line).into_iter().flat_map(|l| l.spans.iter().map(|s| (s.len, s.color)))
+    }
+}
+
 /// `~/.config/polyglot/syntaxes` (or `%APPDATA%\\polyglot\\syntaxes` on Windows).
 pub fn user_syntax_dir() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
