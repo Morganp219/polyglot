@@ -16,6 +16,7 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **29 color themes** with live preview (Catppuccin, Dracula, Nord, Gruvbox, Solarized, GitHub, Monokai, One Half and more). The whole window follows the theme.
 - **Files panel** with folders, file badges, new file / folder, rename, delete, and drag-and-drop to open.
 - **Git built in**: branch in the top bar, changed files colored in the file tree, added/changed/deleted line markers in the editor, and a Git panel to stage, unstage, discard, commit, pull and push (`Ctrl+Shift+G`). It runs your own `git`, so SSH keys and credentials just work.
+- **Language servers (LSP)**: completions as you type (or `Ctrl+Space`), go to definition (`F12` or `Ctrl/Cmd`+click), hover info, and error / warning squiggles with a problems chip in the status bar (`F8` jumps to the next one). Polyglot finds servers you already have installed (rust-analyzer, pyright / basedpyright, typescript-language-server, gopls, clangd, sourcekit-lsp, jdtls, lua-language-server, zls and about 40 more) and starts each one only when you open a file of its language, stopping it again when the last such file closes. "Language Servers: Show Installed" lists what was found and what to install. Pick a different server or turn one off in `~/.config/polyglot/lsp.json`, e.g. `{ "python": { "command": "pylsp" }, "markdown": false }`.
 - **Tabs** with unsaved-change dots, middle-click to close, drag to reorder.
 - **Find in files** in the background (respects `.gitignore`), with match case, whole word, regex, include filters, and Replace All.
 - **Quick open** (`Ctrl+P`) with fuzzy matching, **command palette** (`Ctrl+Shift+P`), **go to line** (`Ctrl+G`).
@@ -64,6 +65,9 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 | Toggle sidebar | Ctrl/Cmd+B |
 | Zoom in / out | Ctrl/Cmd+= / Ctrl/Cmd+- |
 | Build a feature | Ctrl/Cmd+Shift+B |
+| Suggestions | Ctrl+Space |
+| Go to definition | F12 or Ctrl/Cmd+click |
+| Next problem | F8 |
 
 ## Code layout
 
@@ -73,9 +77,10 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 - `src/edit_ops.rs` — text operations (indent, comment, move lines), with unit tests
 - `src/icons.rs` — vector icons
 - `src/claude_cli.rs`, `src/forge.rs`, `src/forge_ui.rs` — the Build a feature window and its pipeline
+- `src/lsp.rs` — language server client: server discovery, lazy start/stop, JSON-RPC over stdio, position conversion, snippets
 
 ## Roadmap
 
-- Language servers (LSP) for completions, go to definition and diagnostics
+- More LSP: rename, find references, signature help, code actions, formatting
 - Tree-sitter for code folding and smarter selection
 - Split editors, minimap, integrated terminal, git status in the explorer

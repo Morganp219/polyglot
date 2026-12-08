@@ -15,6 +15,7 @@ mod git;
 mod highlight;
 mod icons;
 mod terminal;
+mod lsp;
 mod workspace;
 
 use std::path::PathBuf;
