@@ -1,6 +1,7 @@
 //! Polyglot — a fast native code editor written in Rust.
 
 mod app;
+mod claude;
 mod edit_ops;
 mod highlight;
 mod icons;

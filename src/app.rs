@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::claude::{self, ClaudePanel};
 use crate::edit_ops::{self, Edit};
 use crate::icons::{self, Icon};
 use crate::highlight::{to_color, DocHighlight, Highlighting};
@@ -30,6 +31,9 @@ pub struct Settings {
     pub last_folder: Option<PathBuf>,
     pub recent: Vec<PathBuf>,
     pub auto_save: bool,
+    pub show_claude: bool,
+    pub claude_mode: claude::Mode,
+    pub claude_path: Option<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -43,6 +47,9 @@ impl Default for Settings {
             last_folder: None,
             recent: vec![],
             auto_save: false,
+            show_claude: false,
+            claude_mode: claude::Mode::Ask,
+            claude_path: None,
         }
     }
 }
@@ -78,6 +85,7 @@ enum Cmd {
     PickTheme, PickLanguage, ZoomIn, ZoomOut, ZoomReset, ToggleWrap, ToggleAutoSave, ToggleComment,
     Indent, Outdent, MoveLineUp, MoveLineDown, DuplicateLine, DeleteLine, TabSize, IndentWithTabs,
     RefreshExplorer, NewFolder, ShowLanguages, Shortcuts, Quit,
+    ToggleClaude, ClaudeNewChat, ClaudeAddSelection, ClaudeSetPath,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -91,6 +99,10 @@ const ALT_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::ALT };
 /// (command, palette label, shortcut). Order matters for shortcut matching (more modifiers first).
 const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::Palette, "Show All Commands", sc(CMD_SHIFT, Key::P)),
+    (Cmd::ClaudeAddSelection, "Claude Code: Add Selection to Prompt", sc(Modifiers { alt: true, ..Modifiers::COMMAND }, Key::K)),
+    (Cmd::ToggleClaude, "Claude Code: Toggle Panel", sc(CMD, Key::Escape)),
+    (Cmd::ClaudeNewChat, "Claude Code: New Conversation", None),
+    (Cmd::ClaudeSetPath, "Claude Code: Set Path to claude…", None),
     (Cmd::FindInFiles, "Search: Find in Files", sc(CMD_SHIFT, Key::F)),
     (Cmd::ShowExplorer, "View: Show Explorer", sc(CMD_SHIFT, Key::E)),
     (Cmd::SaveAs, "File: Save As…", sc(CMD_SHIFT, Key::S)),
@@ -235,12 +247,16 @@ pub struct App {
     allow_quit: bool,
     pending_cmds: Vec<Cmd>,
     pending_open: Vec<PathBuf>,
+    claude: ClaudePanel,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
         install_fonts(&cc.egui_ctx);
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        let mut claude = ClaudePanel::default();
+        claude.mode = settings.claude_mode;
+        claude.claude_path = settings.claude_path.clone();
         let mut app = Self {
             hl: Highlighting::new(),
             settings,
@@ -263,6 +279,7 @@ impl App {
             allow_quit: false,
             pending_cmds: vec![],
             pending_open: vec![],
+            claude,
         };
         let start = start.or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir()));
         // `polyglot new_file.py`: open the folder and start an unsaved file at that path, like other editors.
@@ -578,6 +595,32 @@ impl App {
             Cmd::MoveLineDown => self.apply_edit(|t, s| edit_ops::move_lines(t, s, 1), ctx),
             Cmd::DuplicateLine => self.apply_edit(|t, s| Some(edit_ops::duplicate_lines(t, s)), ctx),
             Cmd::DeleteLine => self.apply_edit(|t, s| Some(edit_ops::delete_lines(t, s)), ctx),
+            Cmd::ToggleClaude => {
+                self.settings.show_claude = !self.settings.show_claude;
+                self.claude.focus_input = self.settings.show_claude;
+            }
+            Cmd::ClaudeNewChat => {
+                self.settings.show_claude = true;
+                self.claude.new_chat();
+            }
+            Cmd::ClaudeAddSelection => {
+                self.settings.show_claude = true;
+                if let (Some(i), Some(sel)) = (self.active, self.selected_text(ctx)) {
+                    let lang = self.docs[i].syntax.to_lowercase();
+                    let lang = lang.split_whitespace().next().unwrap_or("").to_string();
+                    self.claude.add_to_prompt(&format!("```{lang}\n{}\n```\n", sel.trim_end_matches('\n')));
+                } else {
+                    self.claude.focus_input = true;
+                }
+            }
+            Cmd::ClaudeSetPath => {
+                if let Some(f) = rfd::FileDialog::new().set_title("Choose the claude program").pick_file() {
+                    let p = f.display().to_string();
+                    self.settings.claude_path = Some(p.clone());
+                    self.claude.claude_path = Some(p);
+                    self.notify("Claude Code path saved");
+                }
+            }
             Cmd::RefreshExplorer => {
                 if let Some(ws) = &mut self.ws {
                     ws.refresh();
@@ -609,6 +652,57 @@ impl App {
         }
         let (a, b) = (a.min(b), a.max(b));
         Some(d.text.chars().skip(a).take(b - a).collect())
+    }
+
+    /// The active file and selection (1-based line numbers), for the Claude Code panel.
+    fn editor_context(&self, ctx: &egui::Context) -> claude::EditorContext {
+        let root = self.ws.as_ref().map(|w| w.root.clone());
+        let Some(d) = self.active.map(|i| &self.docs[i]) else { return claude::EditorContext { root, file: None, selection: None } };
+        let (a, b) = TextEditStateExt::selection(ctx, d.id);
+        let selection = (a != b).then(|| {
+            let (a, b) = (a.min(b), a.max(b));
+            let line_of = |c: usize| d.text.chars().take(c).filter(|ch| *ch == '\n').count() + 1;
+            let text: String = d.text.chars().skip(a).take(b - a).collect();
+            (line_of(a), line_of(b.saturating_sub(1).max(a)), text)
+        });
+        claude::EditorContext { root, file: d.path.clone(), selection }
+    }
+
+    fn claude_actions(&mut self, actions: Vec<claude::Action>) {
+        for a in actions {
+            match a {
+                claude::Action::OpenFile(p) => {
+                    self.open_file(&p);
+                }
+                claude::Action::FilesChanged => self.reload_changed_files(),
+            }
+        }
+    }
+
+    /// Pick up edits made outside the editor (by Claude Code): reload open files that have no
+    /// unsaved changes, warn about ones that do, and refresh the file tree.
+    fn reload_changed_files(&mut self) {
+        let mut conflicts = vec![];
+        for d in &mut self.docs {
+            let Some(p) = &d.path else { continue };
+            let Ok(raw) = std::fs::read_to_string(p) else { continue };
+            let text = if raw.contains("\r\n") { raw.replace("\r\n", "\n") } else { raw };
+            if text == d.saved {
+                continue;
+            }
+            if d.dirty() {
+                conflicts.push(d.title.clone());
+            } else {
+                d.text = text.clone();
+                d.saved = text;
+            }
+        }
+        if !conflicts.is_empty() {
+            self.notify(format!("Changed on disk but you have unsaved edits: {}", conflicts.join(", ")));
+        }
+        if let Some(ws) = &mut self.ws {
+            ws.refresh();
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1872,6 +1966,11 @@ impl eframe::App for App {
 
         self.handle_shortcuts(&ctx);
 
+        // Claude Code: follow the open folder, apply what the background process reported.
+        self.claude.set_folder(self.ws.as_ref().map(|w| w.root.clone()));
+        let claude_actions = self.claude.poll();
+        self.claude_actions(claude_actions);
+
         let title = match self.active {
             Some(i) => format!("{}{} — {} — Polyglot", if self.docs[i].dirty() { "● " } else { "" }, self.docs[i].title, self.ws.as_ref().map(|w| w.name()).unwrap_or_default()),
             None => "Polyglot".into(),
@@ -1946,6 +2045,13 @@ impl eframe::App for App {
                         ui.separator();
                         item(ui, "Quit", Cmd::Quit);
                     });
+                    let r = icons::button(ui, Icon::Sparkle, 30.0, self.settings.show_claude, "Claude Code");
+                    if self.claude.busy() && !self.settings.show_claude {
+                        ui.painter().circle_filled(r.rect.right_top() + Vec2::new(-7.0, 7.0), 3.5, claude::CLAUDE_COLOR);
+                    }
+                    if r.clicked() {
+                        self.pending_cmds.push(Cmd::ToggleClaude);
+                    }
                     if icons::button(ui, Icon::Palette, 30.0, false, "Color theme").clicked() {
                         self.pending_cmds.push(Cmd::PickTheme);
                     }
@@ -1996,6 +2102,22 @@ impl eframe::App for App {
                         }
                     });
                 });
+        }
+
+        // ---- Claude Code: a floating card on the right
+        if self.settings.show_claude {
+            let editor = self.editor_context(&ctx);
+            let mut actions = vec![];
+            egui::Panel::right("claude").default_size(400.0).size_range(300.0..=800.0).resizable(true).show_separator_line(false)
+                .frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 4, right: 10, top: 4, bottom: 10 }))
+                .show(ui, |ui| {
+                    egui::Frame::new().fill(card).corner_radius(14.0).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        ui.set_max_width(ui.available_width());
+                        actions = self.claude.ui(ui, accent, &editor);
+                    });
+                });
+            self.claude_actions(actions);
         }
 
         // ---- Editor: a floating card with pill tabs on top and status chips at the bottom
@@ -2055,6 +2177,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let mut s = self.settings.clone();
+        s.claude_mode = self.claude.mode;
         if let Some(Palette { mode: PalMode::Themes { original }, .. }) = &self.palette {
             s.theme = original.clone(); // don't persist a theme that is only being previewed
         }

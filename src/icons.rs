@@ -15,6 +15,7 @@ pub enum Icon {
     ChevronDown,
     Folder,
     Menu,
+    Sparkle,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
@@ -75,6 +76,18 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
             for y in [7.0, 12.0, 17.0] {
                 p.circle_filled(at(12.0, y), 1.6 * u, color);
             }
+        }
+        Icon::Sparkle => {
+            // Eight tapered rays of alternating length.
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0 + 0.2;
+                let d = vec2(a.cos(), a.sin());
+                let n = vec2(-d.y, d.x);
+                let len = if i % 2 == 0 { 10.5 } else { 7.5 } * u;
+                let w = 1.5 * u;
+                p.add(Shape::convex_polygon(vec![c + n * w + d * 1.5 * u, c + d * len, c - n * w + d * 1.5 * u], color, Stroke::NONE));
+            }
+            p.circle_filled(c, 2.2 * u, color);
         }
         Icon::ChevronDown => {
             p.add(poly(&[at(6.0, 9.0), at(12.0, 15.0), at(18.0, 9.0)]));
