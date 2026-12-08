@@ -14,6 +14,7 @@ pub enum Icon {
     ChevronRight,
     ChevronDown,
     Folder,
+    Menu,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
@@ -69,6 +70,11 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
         }
         Icon::ChevronRight => {
             p.add(poly(&[at(9.0, 6.0), at(15.0, 12.0), at(9.0, 18.0)]));
+        }
+        Icon::Menu => {
+            for y in [7.0, 12.0, 17.0] {
+                p.circle_filled(at(12.0, y), 1.6 * u, color);
+            }
         }
         Icon::ChevronDown => {
             p.add(poly(&[at(6.0, 9.0), at(12.0, 15.0), at(18.0, 9.0)]));

@@ -231,6 +231,7 @@ pub struct App {
     selected: Option<PathBuf>,
     toast: Option<(String, f64)>,
     theme_applied: String,
+    last_accent: Color32,
     allow_quit: bool,
     pending_cmds: Vec<Cmd>,
     pending_open: Vec<PathBuf>,
@@ -238,6 +239,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
+        install_fonts(&cc.egui_ctx);
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         let mut app = Self {
             hl: Highlighting::new(),
@@ -257,11 +259,26 @@ impl App {
             selected: None,
             toast: None,
             theme_applied: String::new(),
+            last_accent: Color32::TRANSPARENT,
             allow_quit: false,
             pending_cmds: vec![],
             pending_open: vec![],
         };
         let start = start.or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir()));
+        // `polyglot new_file.py`: open the folder and start an unsaved file at that path, like other editors.
+        if let Some(p) = start.as_ref().filter(|p| !p.exists() && p.extension().is_some()) {
+            let p = std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.clone());
+            let dir = p.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+            app.open_folder(dir);
+            app.new_untitled();
+            let i = app.docs.len() - 1;
+            let d = &mut app.docs[i];
+            d.title = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            d.syntax = app.hl.detect(Some(&p), "");
+            d.path = Some(p);
+            d.saved = "\u{0}".into(); // mark as unsaved until the first save creates the file
+            return app;
+        }
         match start {
             Some(p) if p.is_file() => {
                 let dir = p.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
@@ -929,7 +946,7 @@ impl App {
         };
         let root = ws.root.clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(ws.name().to_uppercase()).small().strong());
+            ui.label(RichText::new(ws.name()).size(12.0).weak());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icons::small(ui, Icon::Refresh, "Refresh").clicked() {
                     self.pending_cmds.push(Cmd::RefreshExplorer);
@@ -1043,8 +1060,6 @@ impl App {
 
     fn search_ui(&mut self, ui: &mut Ui) {
         let s = &mut self.search;
-        ui.label(RichText::new("SEARCH").small().strong());
-        ui.add_space(4.0);
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -1206,41 +1221,39 @@ impl App {
 
     // -------------------------------------------------------------- editor
 
-    fn tabs_ui(&mut self, ui: &mut Ui) {
+    fn tabs_ui(&mut self, ui: &mut Ui, accent: Color32) {
         let mut close = None;
         let mut activate = None;
         let mut swap = None;
         ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 for (i, d) in self.docs.iter().enumerate() {
                     let active = self.active == Some(i);
                     let vis = ui.visuals().clone();
-                    let fg = if active { vis.strong_text_color() } else { vis.text_color().gamma_multiply(0.75) };
+                    let fg = if active { vis.strong_text_color() } else { vis.text_color().gamma_multiply(0.62) };
                     let font = FontId::proportional(13.0);
                     let title_w = ui.painter().layout_no_wrap(d.title.clone(), font.clone(), fg).size().x;
-                    let w = title_w + 62.0;
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click_and_drag());
-                    let bg = if active { vis.extreme_bg_color } else { vis.panel_fill };
-                    ui.painter().rect_filled(rect, 0.0, bg);
+                    let w = title_w + 54.0;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click_and_drag());
+                    let lang = lang_color(&d.title, accent);
                     if active {
-                        ui.painter().hline(rect.x_range(), rect.top() + 0.5, egui::Stroke::new(2.0, vis.selection.stroke.color));
+                        ui.painter().rect_filled(rect, 9.0, lang.gamma_multiply(0.16));
+                        ui.painter().rect_stroke(rect, 9.0, egui::Stroke::new(1.0, lang.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, 9.0, vis.widgets.hovered.weak_bg_fill);
                     }
-                    ui.painter().vline(rect.right(), rect.y_range(), egui::Stroke::new(1.0, vis.widgets.noninteractive.bg_stroke.color));
-                    let (label, color) = file_badge(&d.title);
-                    let badge = egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::new(16.0, 14.0));
-                    ui.painter().rect_filled(badge, 3.0, color);
-                    ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(7.5), Color32::WHITE);
-                    ui.painter().text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, &d.title, font, fg);
-                    let xr = egui::Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(18.0));
+                    ui.painter().circle_filled(egui::pos2(rect.left() + 14.0, rect.center().y), 4.0, if active { lang } else { lang.gamma_multiply(0.55) });
+                    ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, &d.title, font, fg);
+                    let xr = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), Vec2::splat(18.0));
                     let hovering_x = ui.rect_contains_pointer(xr);
                     if hovering_x {
-                        ui.painter().rect_filled(xr, 4.0, vis.widgets.hovered.weak_bg_fill);
+                        ui.painter().rect_filled(xr, 5.0, vis.widgets.hovered.weak_bg_fill);
                     }
                     if d.dirty() && !hovering_x {
-                        ui.painter().circle_filled(xr.center(), 4.0, fg);
+                        ui.painter().circle_stroke(xr.center(), 3.5, egui::Stroke::new(1.5, lang));
                     } else if active || resp.hovered() || hovering_x {
-                        ui.painter().text(xr.center(), egui::Align2::CENTER_CENTER, "×", FontId::proportional(16.0), fg);
+                        ui.painter().text(xr.center(), egui::Align2::CENTER_CENTER, "×", FontId::proportional(15.0), fg);
                     }
                     if resp.clicked() {
                         if hovering_x { close = Some(i) } else { activate = Some(i) }
@@ -1334,13 +1347,13 @@ impl App {
         }
     }
 
-    fn editor_ui(&mut self, ui: &mut Ui) {
+    fn editor_ui(&mut self, ui: &mut Ui, accent: Color32) {
         let Some(i) = self.active else {
             self.welcome_ui(ui);
             return;
         };
         let theme = self.hl.theme(&self.settings.theme);
-        let line_hl = theme.settings.line_highlight.map(to_color).unwrap_or(Color32::from_white_alpha(10));
+        let line_hl = accent.gamma_multiply(0.07);
         let gutter_fg = theme.settings.gutter_foreground.map(to_color).unwrap_or(ui.visuals().text_color().gamma_multiply(0.45));
         let fg = theme.settings.foreground.map(to_color).unwrap_or(ui.visuals().text_color());
         let unit = self.indent_unit();
@@ -1403,11 +1416,12 @@ impl App {
                     let y = gutter_rect.top() + 2.0 + (cursor_line as f32 - 1.0) * row_h;
                     let r = egui::Rect::from_min_size(egui::pos2(clip.left(), y), Vec2::new(clip.width() + 10_000.0, row_h));
                     ui.painter().rect_filled(r, 0.0, line_hl);
+                    ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(gutter_rect.left() + 6.0, y + 3.0), Vec2::new(3.0, row_h - 6.0)), 1.5, accent);
                 }
                 if !settings.word_wrap {
                     for ln in first..last {
                         let y = gutter_rect.top() + 2.0 + ln as f32 * row_h;
-                        let color = if ln + 1 == cursor_line { fg } else { gutter_fg };
+                        let color = if ln + 1 == cursor_line { accent } else { gutter_fg.gamma_multiply(0.8) };
                         ui.painter().text(egui::pos2(gutter_rect.right() - 16.0, y), egui::Align2::RIGHT_TOP, (ln + 1).to_string(), font.clone(), color);
                     }
                 }
@@ -1468,58 +1482,80 @@ impl App {
     }
 
     fn welcome_ui(&mut self, ui: &mut Ui) {
+        let accent = ui.visuals().hyperlink_color;
         ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() / 2.0 - 160.0).max(20.0));
-            ui.label(RichText::new("Polyglot").size(36.0).strong());
-            ui.label(RichText::new(format!("A native code editor for {} languages", self.hl.languages().len())).weak());
-            ui.add_space(24.0);
+            ui.add_space((ui.available_height() / 2.0 - 190.0).max(20.0));
+            let (r, _) = ui.allocate_exact_size(Vec2::new(120.0, 72.0), Sense::hover());
+            paint_logo(ui.painter(), r.center(), 30.0, accent);
+            ui.add_space(8.0);
+            ui.label(RichText::new("polyglot").size(40.0).family(egui::FontFamily::Name("bold".into())));
+            ui.label(RichText::new(format!("Speak any of {} languages. Start anywhere.", self.hl.languages().len())).weak());
+            ui.add_space(26.0);
             let rows = [
-                ("Show all commands", Cmd::Palette),
-                ("Go to file", Cmd::QuickOpen),
-                ("Find in files", Cmd::FindInFiles),
-                ("Open folder", Cmd::OpenFolder),
-                ("New file", Cmd::NewFile),
-                ("Toggle sidebar", Cmd::ToggleSidebar),
+                ("Find a file", Cmd::QuickOpen),
+                ("Run a command", Cmd::Palette),
+                ("Search everywhere", Cmd::FindInFiles),
+                ("Open a folder", Cmd::OpenFolder),
+                ("New scratch file", Cmd::NewFile),
+                ("Change the colors", Cmd::PickTheme),
             ];
-            egui::Grid::new("keys").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-                for (label, cmd) in rows {
-                    if ui.link(label).clicked() {
-                        self.pending_cmds.push(cmd);
-                    }
-                    let s = COMMANDS.iter().find(|c| c.0 == cmd).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
-                    ui.label(RichText::new(s).monospace().weak());
-                    ui.end_row();
+            for (label, cmd) in rows {
+                let s = COMMANDS.iter().find(|c| c.0 == cmd).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(300.0, 34.0), Sense::click());
+                let vis = ui.visuals();
+                let bg = if resp.hovered() { accent.gamma_multiply(0.16) } else { vis.faint_bg_color };
+                ui.painter().rect_filled(rect, 10.0, bg);
+                ui.painter().text(rect.left_center() + Vec2::new(14.0, 0.0), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.5), vis.text_color());
+                ui.painter().text(rect.right_center() - Vec2::new(14.0, 0.0), egui::Align2::RIGHT_CENTER, s, FontId::monospace(12.0), vis.text_color().gamma_multiply(0.55));
+                if resp.clicked() {
+                    self.pending_cmds.push(cmd);
                 }
-            });
+                ui.add_space(6.0);
+            }
         });
     }
 
-    fn status_ui(&mut self, ui: &mut Ui) {
+    fn status_ui(&mut self, ui: &mut Ui, accent: Color32) {
+        let chip = |ui: &mut Ui, text: String, color: Option<Color32>, tip: &str| -> bool {
+            let font = FontId::proportional(11.5);
+            let fg = ui.visuals().text_color().gamma_multiply(0.8);
+            let w = ui.painter().layout_no_wrap(text.clone(), font.clone(), fg).size().x + if color.is_some() { 30.0 } else { 18.0 };
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+            let bg = if resp.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { ui.visuals().faint_bg_color };
+            ui.painter().rect_filled(rect, 11.0, bg);
+            let mut x = rect.left() + 9.0;
+            if let Some(c) = color {
+                ui.painter().circle_filled(egui::pos2(x + 4.0, rect.center().y), 4.0, c);
+                x += 12.0;
+            }
+            ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, text, font, fg);
+            resp.on_hover_text(tip).clicked()
+        };
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            if let Some(ws) = &self.ws {
-                ui.label(RichText::new(ws.name()).small());
-                if ws.indexing() {
-                    ui.label(RichText::new("indexing…").small().weak());
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if let (Some(i), Some(ws)) = (self.active, &self.ws) {
+                if let Some(p) = &self.docs[i].path {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(ws.rel(p).replace('/', "  /  ")).size(11.5).weak());
                 }
             }
+            if self.ws.as_ref().map(|w| w.indexing()).unwrap_or(false) {
+                ui.label(RichText::new("indexing…").size(11.0).weak());
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let theme = self.settings.theme.clone();
-                if ui.add(egui::Label::new(RichText::new(theme).small()).sense(Sense::click())).on_hover_text("Color Theme").clicked() {
-                    self.pending_cmds.push(Cmd::PickTheme);
-                }
+                ui.add_space(4.0);
                 if let Some(i) = self.active {
                     let d = &self.docs[i];
-                    if ui.add(egui::Label::new(RichText::new(&d.syntax).small()).sense(Sense::click())).on_hover_text("Select Language Mode").clicked() {
+                    let (syntax, crlf, cur) = (d.syntax.clone(), d.line_ending_crlf, d.cursor);
+                    if chip(ui, syntax, Some(accent), "Language mode") {
                         self.pending_cmds.push(Cmd::PickLanguage);
                     }
-                    ui.label(RichText::new(if d.line_ending_crlf { "CRLF" } else { "LF" }).small());
-                    ui.label(RichText::new("UTF-8").small());
-                    let ind = if self.settings.insert_spaces { format!("Spaces: {}", self.settings.tab_size) } else { format!("Tab Size: {}", self.settings.tab_size) };
-                    if ui.add(egui::Label::new(RichText::new(ind).small()).sense(Sense::click())).on_hover_text("Change tab size").clicked() {
+                    let ind = if self.settings.insert_spaces { format!("{} spaces", self.settings.tab_size) } else { format!("tabs {}", self.settings.tab_size) };
+                    if chip(ui, ind, None, "Indentation") {
                         self.pending_cmds.push(Cmd::TabSize);
                     }
-                    if ui.add(egui::Label::new(RichText::new(format!("Ln {}, Col {}", d.cursor.0, d.cursor.1)).small()).sense(Sense::click())).on_hover_text("Go to Line").clicked() {
+                    chip(ui, if crlf { "CRLF".into() } else { "LF".into() }, None, "Line endings");
+                    if chip(ui, format!("{}:{}", cur.0, cur.1), None, "Go to line") {
                         self.pending_cmds.push(Cmd::GotoLine);
                     }
                 }
@@ -1674,11 +1710,35 @@ impl App {
         }
     }
 
+    /// The window's accent follows the language of the active file, easing between colors.
+    fn accent_color(&mut self, ctx: &egui::Context) -> Color32 {
+        let theme = self.hl.theme(&self.settings.theme);
+        let fallback = theme.settings.caret.map(to_color).filter(|c| egui::ecolor::Hsva::from(*c).s > 0.25).unwrap_or(Color32::from_rgb(122, 162, 247));
+        let target = self.active.map(|i| lang_color(&self.docs[i].title, fallback)).unwrap_or(fallback);
+        let t = 0.35;
+        let r = ctx.animate_value_with_time(Id::new("acc-r"), target.r() as f32, t);
+        let g = ctx.animate_value_with_time(Id::new("acc-g"), target.g() as f32, t);
+        let b = ctx.animate_value_with_time(Id::new("acc-b"), target.b() as f32, t);
+        let accent = Color32::from_rgb(r as u8, g as u8, b as u8);
+        if accent != self.last_accent {
+            self.last_accent = accent;
+            let mut style = (*ctx.global_style()).clone();
+            style.visuals.selection.bg_fill = accent.gamma_multiply(0.38);
+            style.visuals.selection.stroke.color = style.visuals.strong_text_color();
+            style.visuals.text_cursor.stroke = egui::Stroke::new(2.0, accent);
+            style.visuals.hyperlink_color = accent;
+            style.visuals.widgets.active.bg_fill = accent.gamma_multiply(0.5);
+            ctx.set_global_style(style);
+        }
+        accent
+    }
+
     fn apply_theme(&mut self, ctx: &egui::Context) {
         if self.theme_applied == self.settings.theme {
             return;
         }
         self.theme_applied = self.settings.theme.clone();
+        self.last_accent = Color32::TRANSPARENT;
         let t = self.hl.theme(&self.settings.theme);
         let dark = is_dark(t);
         let bg = t.settings.background.map(to_color).unwrap_or(if dark { Color32::from_gray(30) } else { Color32::WHITE });
@@ -1691,9 +1751,14 @@ impl App {
         };
         let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         v.extreme_bg_color = bg;
-        v.panel_fill = shade(bg, 0.18);
-        v.window_fill = shade(bg, 0.10);
-        v.faint_bg_color = shade(bg, 0.08);
+        v.panel_fill = shade(bg, 0.30);
+        v.window_fill = shade(bg, 0.12);
+        v.faint_bg_color = if dark { bg.lerp_to_gamma(fg, 0.06) } else { bg.lerp_to_gamma(Color32::BLACK, 0.04) };
+        v.window_corner_radius = egui::CornerRadius::same(12);
+        v.menu_corner_radius = egui::CornerRadius::same(10);
+        v.widgets.inactive.corner_radius = egui::CornerRadius::same(7);
+        v.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
+        v.widgets.active.corner_radius = egui::CornerRadius::same(7);
         v.override_text_color = Some(fg);
         v.selection.bg_fill = Color32::from_rgb(sel.r(), sel.g(), sel.b());
         v.selection.stroke.color = if dark { Color32::WHITE } else { Color32::BLACK };
@@ -1708,6 +1773,28 @@ impl App {
         style.visuals = v;
         ctx.set_global_style(style);
     }
+}
+
+/// The logo: three overlapping speech bubbles ("many tongues"), tinted around the accent hue.
+fn paint_logo(p: &egui::Painter, c: egui::Pos2, r: f32, accent: Color32) {
+    let base = egui::ecolor::Hsva::from(accent);
+    for (k, (dx, dy)) in [(-0.55f32, 0.25f32), (0.55, 0.25), (0.0, -0.45)].iter().enumerate() {
+        let h = (base.h + k as f32 * 0.09).fract();
+        let col: Color32 = egui::ecolor::Hsva::new(h, base.s.max(0.45), base.v.max(0.7), 0.85).into();
+        p.circle_filled(c + Vec2::new(dx * r, dy * r), r * 0.72, col);
+    }
+}
+
+/// Accent for a file: its language color, adjusted so it reads on the current background.
+fn lang_color(name: &str, fallback: Color32) -> Color32 {
+    let (_, c) = file_badge(name);
+    let mut hsva = egui::ecolor::Hsva::from(c);
+    if hsva.s < 0.25 {
+        return fallback;
+    }
+    hsva.s = hsva.s.clamp(0.45, 0.85);
+    hsva.v = hsva.v.clamp(0.72, 0.95);
+    hsva.into()
 }
 
 /// Small colored badge for a file, using the extension and a hue derived from it.
@@ -1728,6 +1815,19 @@ fn file_badge(name: &str) -> (String, Color32) {
         egui::ecolor::Hsva::new(hue, 0.45, 0.55, 1.0).into()
     });
     (ext.chars().take(3).collect::<String>().to_uppercase(), color)
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("inter".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf"))));
+    fonts.font_data.insert("inter-semibold".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))));
+    fonts.font_data.insert("jetbrains".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"))));
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "inter".into());
+    fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "jetbrains".into());
+    let mut bold = vec!["inter-semibold".to_string()];
+    bold.extend(fonts.families[&egui::FontFamily::Proportional].iter().cloned());
+    fonts.families.insert(egui::FontFamily::Name("bold".into()), bold);
+    ctx.set_fonts(fonts);
 }
 
 fn is_dark(t: &syntect::highlighting::Theme) -> bool {
@@ -1778,129 +1878,150 @@ impl eframe::App for App {
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
 
-        let panel_fill = ctx.global_style().visuals.panel_fill;
+        let accent = self.accent_color(&ctx);
+        let desk = ctx.global_style().visuals.panel_fill;
+        let card = ctx.global_style().visuals.window_fill;
         let editor_bg = ctx.global_style().visuals.extreme_bg_color;
 
-        egui::Panel::top("menu").frame(egui::Frame::new().fill(panel_fill).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                let mut item = |ui: &mut Ui, label: &str, cmd: Cmd| {
-                    let s = COMMANDS.iter().find(|c| c.0 == cmd).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
-                    if ui.add(egui::Button::new(label).shortcut_text(s)).clicked() {
-                        self.pending_cmds.push(cmd);
-                        ui.close();
-                    }
-                };
-                ui.menu_button("File", |ui| {
-                    item(ui, "New File", Cmd::NewFile);
-                    item(ui, "Open File…", Cmd::OpenFile);
-                    item(ui, "Open Folder…", Cmd::OpenFolder);
-                    ui.separator();
-                    item(ui, "Save", Cmd::Save);
-                    item(ui, "Save As…", Cmd::SaveAs);
-                    item(ui, "Save All", Cmd::SaveAll);
-                    item(ui, "Auto Save", Cmd::ToggleAutoSave);
-                    ui.separator();
-                    item(ui, "Revert File", Cmd::Revert);
-                    item(ui, "Close Editor", Cmd::CloseTab);
-                    item(ui, "Close All", Cmd::CloseAll);
-                    ui.separator();
-                    item(ui, "Quit", Cmd::Quit);
-                });
-                ui.menu_button("Edit", |ui| {
-                    item(ui, "Find", Cmd::Find);
-                    item(ui, "Find in Files", Cmd::FindInFiles);
-                    ui.separator();
-                    item(ui, "Toggle Line Comment", Cmd::ToggleComment);
-                    item(ui, "Indent", Cmd::Indent);
-                    item(ui, "Outdent", Cmd::Outdent);
-                    item(ui, "Move Line Up", Cmd::MoveLineUp);
-                    item(ui, "Move Line Down", Cmd::MoveLineDown);
-                    item(ui, "Duplicate Line", Cmd::DuplicateLine);
-                    item(ui, "Delete Line", Cmd::DeleteLine);
-                });
-                ui.menu_button("View", |ui| {
-                    item(ui, "Command Palette…", Cmd::Palette);
-                    item(ui, "Explorer", Cmd::ShowExplorer);
-                    item(ui, "Search", Cmd::FindInFiles);
-                    item(ui, "Toggle Side Bar", Cmd::ToggleSidebar);
-                    ui.separator();
-                    item(ui, "Color Theme…", Cmd::PickTheme);
-                    item(ui, "Language Mode…", Cmd::PickLanguage);
-                    item(ui, "Word Wrap", Cmd::ToggleWrap);
-                    item(ui, "Zoom In", Cmd::ZoomIn);
-                    item(ui, "Zoom Out", Cmd::ZoomOut);
-                    item(ui, "Reset Zoom", Cmd::ZoomReset);
-                });
-                ui.menu_button("Go", |ui| {
-                    item(ui, "Go to File…", Cmd::QuickOpen);
-                    item(ui, "Go to Line…", Cmd::GotoLine);
-                    item(ui, "Next Editor", Cmd::NextTab);
-                    item(ui, "Previous Editor", Cmd::PrevTab);
-                });
-                ui.menu_button("Help", |ui| {
-                    item(ui, "Keyboard Shortcuts", Cmd::Shortcuts);
-                    item(ui, "Supported Languages", Cmd::ShowLanguages);
-                });
-            });
-        });
-
-        egui::Panel::bottom("status").exact_size(24.0).frame(egui::Frame::new().fill(panel_fill).inner_margin(egui::Margin::symmetric(10, 0))).show(ui, |ui| self.status_ui(ui));
-
-        // Activity bar
-        egui::Panel::left("activity").exact_size(44.0).resizable(false).frame(egui::Frame::new().fill(panel_fill).inner_margin(egui::Margin::symmetric(4, 8))).show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                for (icon, view, tip) in [(Icon::Files, SideView::Explorer, "Explorer (Ctrl+Shift+E)"), (Icon::Search, SideView::Search, "Search (Ctrl+Shift+F)")] {
-                    let on = self.settings.show_sidebar && self.side == view;
-                    let r = icons::button(ui, icon, 36.0, on, tip);
-                    if on {
-                        let accent = ui.visuals().selection.stroke.color;
-                        ui.painter().vline(r.rect.left() - 4.0, r.rect.y_range(), egui::Stroke::new(2.0, accent));
-                    }
+        // ---- Top bar: logo, workspace, a single search pill, a few icons. No menu bar.
+        egui::Panel::top("topbar").exact_size(48.0).frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 14, right: 12, top: 8, bottom: 4 })).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::hover());
+                paint_logo(ui.painter(), r.center(), 11.0, accent);
+                ui.label(RichText::new("polyglot").size(15.0).family(egui::FontFamily::Name("bold".into())));
+                if let Some(ws) = &self.ws {
+                    ui.label(RichText::new("/").weak());
+                    let r = ui.add(egui::Label::new(RichText::new(ws.name()).size(13.0)).sense(Sense::click())).on_hover_text(ws.root.display().to_string());
                     if r.clicked() {
-                        if on { self.settings.show_sidebar = false } else { self.settings.show_sidebar = true; self.side = view; if view == SideView::Search { self.search.focus = true; } }
+                        self.pending_cmds.push(Cmd::OpenFolder);
                     }
-                    ui.add_space(4.0);
                 }
-                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    if icons::button(ui, Icon::Gear, 36.0, false, "Command Palette (Ctrl+Shift+P)").clicked() {
-                        self.pending_cmds.push(Cmd::Palette);
-                    }
-                    if icons::button(ui, Icon::Palette, 36.0, false, "Color Theme").clicked() {
+                // Search pill, centered in the window
+                let full = ui.max_rect();
+                let pill_w = (full.width() * 0.42).clamp(220.0, 520.0);
+                let pill = egui::Rect::from_center_size(egui::pos2(full.center().x, full.center().y), Vec2::new(pill_w, 30.0));
+                let resp = ui.interact(pill, Id::new("search-pill"), Sense::click());
+                let vis = ui.visuals();
+                ui.painter().rect_filled(pill, 15.0, if resp.hovered() { card.gamma_multiply(1.0).lerp_to_gamma(accent, 0.08) } else { card });
+                ui.painter().rect_stroke(pill, 15.0, egui::Stroke::new(1.0, if resp.hovered() { accent.gamma_multiply(0.6) } else { vis.widgets.noninteractive.bg_stroke.color }), egui::StrokeKind::Inside);
+                icons::paint(ui.painter(), egui::Rect::from_center_size(pill.left_center() + Vec2::new(18.0, 0.0), Vec2::splat(15.0)), Icon::Search, vis.text_color().gamma_multiply(0.6));
+                ui.painter().text(pill.left_center() + Vec2::new(34.0, 0.0), egui::Align2::LEFT_CENTER, "Search files, commands, lines", FontId::proportional(13.0), vis.text_color().gamma_multiply(0.55));
+                let kb = ui.ctx().format_shortcut(&KeyboardShortcut::new(CMD, Key::P));
+                ui.painter().text(pill.right_center() - Vec2::new(14.0, 0.0), egui::Align2::RIGHT_CENTER, kb, FontId::monospace(11.5), vis.text_color().gamma_multiply(0.45));
+                if resp.clicked() {
+                    self.pending_cmds.push(Cmd::QuickOpen);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let r = icons::button(ui, Icon::Menu, 30.0, false, "Menu");
+                    egui::Popup::menu(&r).show(|ui| {
+                        ui.set_min_width(230.0);
+                        let mut item = |ui: &mut Ui, label: &str, cmd: Cmd| {
+                            let s = COMMANDS.iter().find(|c| c.0 == cmd).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                            if ui.add(egui::Button::new(label).shortcut_text(s).frame(false)).clicked() {
+                                self.pending_cmds.push(cmd);
+                                ui.close();
+                            }
+                        };
+                        item(ui, "New File", Cmd::NewFile);
+                        item(ui, "Open File…", Cmd::OpenFile);
+                        item(ui, "Open Folder…", Cmd::OpenFolder);
+                        item(ui, "Save", Cmd::Save);
+                        item(ui, "Save As…", Cmd::SaveAs);
+                        item(ui, "Save All", Cmd::SaveAll);
+                        ui.separator();
+                        item(ui, "Find", Cmd::Find);
+                        item(ui, "Go to Line…", Cmd::GotoLine);
+                        item(ui, "Toggle Comment", Cmd::ToggleComment);
+                        ui.separator();
+                        item(ui, "Language Mode…", Cmd::PickLanguage);
+                        item(ui, "Word Wrap", Cmd::ToggleWrap);
+                        item(ui, "Auto Save", Cmd::ToggleAutoSave);
+                        item(ui, "Zoom In", Cmd::ZoomIn);
+                        item(ui, "Zoom Out", Cmd::ZoomOut);
+                        ui.separator();
+                        item(ui, "All Commands…", Cmd::Palette);
+                        item(ui, "Keyboard Shortcuts", Cmd::Shortcuts);
+                        item(ui, "Supported Languages", Cmd::ShowLanguages);
+                        ui.separator();
+                        item(ui, "Quit", Cmd::Quit);
+                    });
+                    if icons::button(ui, Icon::Palette, 30.0, false, "Color theme").clicked() {
                         self.pending_cmds.push(Cmd::PickTheme);
                     }
+                    let on = self.settings.show_sidebar && self.side == SideView::Search;
+                    if icons::button(ui, Icon::Search, 30.0, on, "Search in files").clicked() {
+                        if on { self.settings.show_sidebar = false } else { self.pending_cmds.push(Cmd::FindInFiles) }
+                    }
+                    let on = self.settings.show_sidebar && self.side == SideView::Explorer;
+                    if icons::button(ui, Icon::Files, 30.0, on, "Files").clicked() {
+                        if on { self.settings.show_sidebar = false } else { self.pending_cmds.push(Cmd::ShowExplorer) }
+                    }
                 });
             });
         });
 
+        // ---- Sidebar: a floating card
         if self.settings.show_sidebar {
-            egui::Panel::left("sidebar").default_size(260.0).size_range(160.0..=600.0).resizable(true).frame(egui::Frame::new().fill(panel_fill).inner_margin(egui::Margin { left: 10, right: 6, top: 8, bottom: 4 })).show(ui, |ui| {
-                match self.side {
-                    SideView::Explorer => self.explorer_ui(ui),
-                    SideView::Search => self.search_ui(ui),
-                }
-            });
+            egui::Panel::left("sidebar").default_size(270.0).size_range(180.0..=600.0).resizable(true).show_separator_line(false)
+                .frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 10 }))
+                .show(ui, |ui| {
+                    egui::Frame::new().fill(card).corner_radius(14.0).inner_margin(egui::Margin { left: 10, right: 6, top: 10, bottom: 6 }).show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        ui.set_max_width(ui.available_width());
+                        // Segmented switch
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let w = ((ui.available_width() - 4.0) / 2.0).floor();
+                            for (label, view) in [("Files", SideView::Explorer), ("Search", SideView::Search)] {
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+                                let on = self.side == view;
+                                if on {
+                                    ui.painter().rect_filled(rect, 8.0, accent.gamma_multiply(0.18));
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(rect, 8.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                                }
+                                let fg = if on { ui.visuals().strong_text_color() } else { ui.visuals().text_color().gamma_multiply(0.6) };
+                                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(12.5), fg);
+                                if resp.clicked() {
+                                    self.side = view;
+                                    if view == SideView::Search { self.search.focus = true; }
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        match self.side {
+                            SideView::Explorer => self.explorer_ui(ui),
+                            SideView::Search => self.search_ui(ui),
+                        }
+                    });
+                });
         }
 
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(editor_bg)).show(ui, |ui| {
-            if !self.docs.is_empty() {
-                egui::Frame::new().fill(panel_fill).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.tabs_ui(ui);
-                });
-                // Breadcrumbs
-                if let (Some(i), Some(ws)) = (self.active, &self.ws) {
-                    if let Some(p) = &self.docs.get(i).and_then(|d| d.path.clone()) {
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            ui.label(RichText::new(ws.rel(p).replace('/', "  ›  ")).small().weak());
-                        });
-                    }
+        // ---- Editor: a floating card with pill tabs on top and status chips at the bottom
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 6, right: 10, top: 4, bottom: 10 })).show(ui, |ui| {
+            egui::Frame::new().fill(editor_bg).corner_radius(14.0).inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 6 }).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                if !self.docs.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        self.tabs_ui(ui, accent);
+                    });
+                    ui.add_space(4.0);
                 }
-            }
-            if self.find.is_some() {
-                self.find_bar_ui(ui);
-            }
-            self.editor_ui(ui);
+                if self.find.is_some() {
+                    self.find_bar_ui(ui);
+                }
+                let footer_h = 28.0;
+                let avail = ui.available_size();
+                ui.allocate_ui(Vec2::new(avail.x, (avail.y - footer_h).max(50.0)), |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.editor_ui(ui, accent);
+                });
+                if self.active.is_some() {
+                    ui.allocate_ui(Vec2::new(avail.x, footer_h), |ui| self.status_ui(ui, accent));
+                }
+            });
         });
 
         if self.palette.is_some() {

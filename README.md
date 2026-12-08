@@ -4,11 +4,15 @@ A fast, native code editor written in Rust. No Electron, no web view: the whole 
 
 ![Polyglot editing Rust](docs/screenshots/1-rust.png)
 
+## Its own look
+
+Polyglot isn't a VS Code lookalike. The whole window takes on the color of the language you're editing, so Rust is copper, Python is blue and Go is cyan, and it eases between them as you switch tabs. The panels float as rounded cards on a darker desk. A single search pill replaces the menu bar, tabs are pills with a language dot, and the status bar is a row of chips inside the editor card. The interface uses Inter and the code uses JetBrains Mono, both bundled.
+
 ## Features
 
 - **194 languages highlighted out of the box**, picked by file name, extension, or shebang line. Add any other language by dropping a `.sublime-syntax` file into `~/.config/polyglot/syntaxes` (Windows: `%APPDATA%\polyglot\syntaxes`).
 - **29 color themes** with live preview (Catppuccin, Dracula, Nord, Gruvbox, Solarized, GitHub, Monokai, One Half and more). The whole window follows the theme.
-- **Explorer** with folders, file badges, new file / folder, rename, delete, and drag-and-drop to open.
+- **Files panel** with folders, file badges, new file / folder, rename, delete, and drag-and-drop to open.
 - **Tabs** with unsaved-change dots, middle-click to close, drag to reorder.
 - **Find in files** in the background (respects `.gitignore`), with match case, whole word, regex, include filters, and Replace All.
 - **Quick open** (`Ctrl+P`) with fuzzy matching, **command palette** (`Ctrl+Shift+P`), **go to line** (`Ctrl+G`).
