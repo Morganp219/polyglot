@@ -22,7 +22,8 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 
 - `src/main.rs` — command line (`polyglot .`, `polyglot file.py`) and window setup
 - `src/app.rs` — the UI: top bar, side panels, tabs, editor, palette, modals
-- `src/highlight.rs` — language detection and incremental highlighting
+- `src/highlight.rs` — language detection, incremental highlighting, and the fallback coloring for sparse grammars
+- `assets/syntaxes/` — bundled grammars that override bat's (baked in by `build.rs`)
 - `src/workspace.rs` — folder tree, file index, background search
 - `src/edit_ops.rs` — pure text operations, unit tested
 - `src/icons.rs` — vector icons drawn with the painter
