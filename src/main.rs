@@ -13,6 +13,7 @@ mod git;
 mod highlight;
 mod syntax_tree;
 mod icons;
+mod terminal;
 mod workspace;
 
 use std::path::PathBuf;

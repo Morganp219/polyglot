@@ -15,6 +15,10 @@ pub enum Icon {
     ChevronDown,
     Folder,
     Menu,
+    Terminal,
+    Plus,
+    Close,
+    Clear,
     Branch,
 }
 
@@ -86,6 +90,25 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
         }
         Icon::ChevronDown => {
             p.add(poly(&[at(6.0, 9.0), at(12.0, 15.0), at(18.0, 9.0)]));
+        }
+        Icon::Terminal => {
+            p.rect_stroke(Rect::from_min_max(at(2.5, 4.0), at(21.5, 20.0)), 3.0 * u, s, egui::StrokeKind::Middle);
+            p.add(poly(&[at(7.0, 9.0), at(10.5, 12.0), at(7.0, 15.0)]));
+            p.line_segment([at(12.5, 15.5), at(17.0, 15.5)], s);
+        }
+        Icon::Plus => {
+            p.line_segment([at(12.0, 5.0), at(12.0, 19.0)], s);
+            p.line_segment([at(5.0, 12.0), at(19.0, 12.0)], s);
+        }
+        Icon::Close => {
+            p.line_segment([at(6.0, 6.0), at(18.0, 18.0)], s);
+            p.line_segment([at(18.0, 6.0), at(6.0, 18.0)], s);
+        }
+        Icon::Clear => {
+            // A broom-ish eraser: slanted block with a base line.
+            p.add(poly(&[at(9.0, 18.0), at(4.5, 13.5), at(13.5, 4.5), at(20.0, 11.0), at(13.0, 18.0), at(9.0, 18.0)]));
+            p.line_segment([at(9.0, 9.0), at(15.5, 15.5)], s);
+            p.line_segment([at(13.0, 20.5), at(21.0, 20.5)], s);
         }
     }
 }
