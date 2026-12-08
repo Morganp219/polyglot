@@ -13,6 +13,7 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **194 languages highlighted out of the box**, picked by file name, extension, or shebang line. Add any other language by dropping a `.sublime-syntax` file into `~/.config/polyglot/syntaxes` (Windows: `%APPDATA%\polyglot\syntaxes`).
 - **29 color themes** with live preview (Catppuccin, Dracula, Nord, Gruvbox, Solarized, GitHub, Monokai, One Half and more). The whole window follows the theme.
 - **Files panel** with folders, file badges, new file / folder, rename, delete, and drag-and-drop to open.
+- **Git built in**: branch in the top bar, changed files colored in the file tree, added/changed/deleted line markers in the editor, and a Git panel to stage, unstage, discard, commit, pull and push (`Ctrl+Shift+G`). It runs your own `git`, so SSH keys and credentials just work.
 - **Tabs** with unsaved-change dots, middle-click to close, drag to reorder.
 - **Find in files** in the background (respects `.gitignore`), with match case, whole word, regex, include filters, and Replace All.
 - **Quick open** (`Ctrl+P`) with fuzzy matching, **command palette** (`Ctrl+Shift+P`), **go to line** (`Ctrl+G`).
@@ -27,6 +28,14 @@ You need Rust 1.85 or newer ([rustup.rs](https://rustup.rs)).
 ```sh
 cargo run --release -- path/to/folder   # or a single file
 cargo run --release -- examples/polyglot-demo
+```
+
+Once `polyglot` is on your PATH it works like `code`:
+
+```sh
+polyglot .            # open the current folder
+polyglot apple.py     # open apple.py, creating it if it doesn't exist
+polyglot -w notes.md  # stay attached to the terminal until the window closes
 ```
 
 On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.

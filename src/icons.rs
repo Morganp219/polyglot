@@ -15,6 +15,7 @@ pub enum Icon {
     ChevronDown,
     Folder,
     Menu,
+    Branch,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
@@ -70,6 +71,13 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
         }
         Icon::ChevronRight => {
             p.add(poly(&[at(9.0, 6.0), at(15.0, 12.0), at(9.0, 18.0)]));
+        }
+        Icon::Branch => {
+            p.circle_stroke(at(7.0, 5.0), 2.4 * u, s);
+            p.circle_stroke(at(7.0, 19.0), 2.4 * u, s);
+            p.circle_stroke(at(17.0, 7.0), 2.4 * u, s);
+            p.line_segment([at(7.0, 7.4), at(7.0, 16.6)], s);
+            p.add(Shape::CubicBezier(egui::epaint::CubicBezierShape::from_points_stroke([at(17.0, 9.4), at(17.0, 14.0), at(8.0, 12.0), at(7.0, 16.0)], false, Color32::TRANSPARENT, s)));
         }
         Icon::Menu => {
             for y in [7.0, 12.0, 17.0] {
