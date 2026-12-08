@@ -54,7 +54,9 @@ pub struct Doc {
     path: Option<PathBuf>,
     title: String,
     text: String,
-    saved: String,
+    /// Fingerprint of the text on disk, used for the unsaved-changes dot.
+    /// (A full second copy of every open file would double its memory.)
+    saved: Saved,
     syntax: String,
     hl: DocHighlight,
     /// Selection to apply on the next frame (char indices) + whether to scroll there.
@@ -62,11 +64,38 @@ pub struct Doc {
     cursor: (usize, usize),
     line_ending_crlf: bool,
     last_edit: f64,
+    /// Undo history depth chosen for this file's size (0 = not set yet).
+    undo_limit: usize,
 }
 impl Doc {
     fn dirty(&self) -> bool {
-        self.text != self.saved
+        self.saved.len != self.text.len() || self.saved != Saved::of(&self.text)
     }
+}
+
+/// Length + hash of a saved text. Comparing lengths first keeps `dirty()` cheap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Saved {
+    len: usize,
+    hash: u64,
+}
+impl Saved {
+    fn of(text: &str) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        Self { len: text.len(), hash: h.finish() }
+    }
+    /// Never equal to any real text: the file still has to be created.
+    fn never() -> Self {
+        Self { len: usize::MAX, hash: 0 }
+    }
+}
+
+/// Undo snapshots are full copies of the file, so big files get fewer of them.
+fn undo_limit_for(len: usize) -> usize {
+    const BUDGET: usize = 32 * 1024 * 1024;
+    (BUDGET / len.max(1)).clamp(10, 100)
 }
 
 // ------------------------------------------------------------------ commands
@@ -217,6 +246,9 @@ struct SearchPanel {
 // ------------------------------------------------------------------ app
 
 pub struct App {
+    /// Last window title sent, so we only send a new one when it changes
+    /// (sending a viewport command every frame keeps the app repainting nonstop).
+    window_title: String,
     hl: Highlighting,
     settings: Settings,
     ws: Option<Workspace>,
@@ -261,6 +293,7 @@ impl App {
             theme_applied: String::new(),
             last_accent: Color32::TRANSPARENT,
             allow_quit: false,
+            window_title: String::new(),
             pending_cmds: vec![],
             pending_open: vec![],
         };
@@ -276,7 +309,7 @@ impl App {
             d.title = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             d.syntax = app.hl.detect(Some(&p), "");
             d.path = Some(p);
-            d.saved = "\u{0}".into(); // mark as unsaved until the first save creates the file
+            d.saved = Saved::never(); // mark as unsaved until the first save creates the file
             return app;
         }
         match start {
@@ -341,7 +374,7 @@ impl App {
             id: Id::new(("doc", self.next_id)),
             path: Some(path.to_path_buf()),
             title,
-            saved: text.clone(),
+            saved: Saved::of(&text),
             text,
             syntax,
             hl: DocHighlight::default(),
@@ -349,6 +382,7 @@ impl App {
             cursor: (1, 1),
             line_ending_crlf: crlf,
             last_edit: 0.0,
+            undo_limit: 0,
         };
         self.next_id += 1;
         let at = self.active.map(|a| a + 1).unwrap_or(self.docs.len());
@@ -368,13 +402,14 @@ impl App {
             path: None,
             title: format!("Untitled-{n}"),
             text: String::new(),
-            saved: String::new(),
+            saved: Saved::of(""),
             syntax: "Plain Text".into(),
             hl: DocHighlight::default(),
             jump: Some((0, 0)),
             cursor: (1, 1),
             line_ending_crlf: false,
             last_edit: 0.0,
+            undo_limit: 0,
         });
         self.next_id += 1;
         self.active = Some(self.docs.len() - 1);
@@ -402,7 +437,7 @@ impl App {
         let out = if d.line_ending_crlf { d.text.replace('\n', "\r\n") } else { d.text.clone() };
         match std::fs::write(&path, out) {
             Ok(()) => {
-                d.saved = d.text.clone();
+                d.saved = Saved::of(&d.text);
                 if need_path {
                     if let Some(ws) = &mut self.ws {
                         ws.refresh();
@@ -506,7 +541,18 @@ impl App {
             Cmd::Revert => {
                 if let Some(i) = self.active {
                     let d = &mut self.docs[i];
-                    d.text = d.saved.clone();
+                    let on_disk = d.path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| {
+                        let raw = String::from_utf8_lossy(&b).into_owned();
+                        if raw.contains("\r\n") { raw.replace("\r\n", "\n") } else { raw }
+                    });
+                    match on_disk {
+                        Some(t) => {
+                            d.saved = Saved::of(&t);
+                            d.text = t;
+                        }
+                        // Not on disk yet (or untitled): revert to empty.
+                        None => d.text.clear(),
+                    }
                 }
             }
             Cmd::QuickOpen => self.open_palette(PalMode::Files, ""),
@@ -1429,6 +1475,16 @@ impl App {
                 let syntax = d.syntax.clone();
                 let theme_name = settings.theme.clone();
                 let wrap = settings.word_wrap;
+                if d.undo_limit == 0 || undo_limit_for(d.text.len()) * 2 < d.undo_limit {
+                    // Set (or shrink, if the file grew a lot) the undo depth before egui records history.
+                    let limit = undo_limit_for(d.text.len());
+                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), d.id).unwrap_or_default();
+                    let mut undo_settings = egui::util::undoer::Settings::default();
+                    undo_settings.max_undos = limit;
+                    st.set_undoer(egui::util::undoer::Undoer::with_settings(undo_settings));
+                    st.store(ui.ctx(), d.id);
+                    d.undo_limit = limit;
+                }
                 let cache = &mut d.hl;
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
                     let job = hl.layout(cache, &syntax, &theme_name, buf.as_str(), font.clone(), if wrap { wrap_width } else { f32::INFINITY });
@@ -1846,6 +1902,13 @@ impl TextEditStateExt {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // egui sizes its font atlas to the GPU's max texture side (16384 on Macs), so the
+        // atlas can grow to hundreds of MB in RAM and VRAM. 2048 wide is plenty for text:
+        // when it fills up egui simply clears it and re-rasterizes the glyphs in use.
+        raw_input.max_texture_side = Some(raw_input.max_texture_side.map_or(2048, |m| m.min(2048)));
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
@@ -1876,7 +1939,10 @@ impl eframe::App for App {
             Some(i) => format!("{}{} — {} — Polyglot", if self.docs[i].dirty() { "● " } else { "" }, self.docs[i].title, self.ws.as_ref().map(|w| w.name()).unwrap_or_default()),
             None => "Polyglot".into(),
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        if title != self.window_title {
+            self.window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
 
         let accent = self.accent_color(&ctx);
         let desk = ctx.global_style().visuals.panel_fill;
