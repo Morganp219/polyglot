@@ -1960,6 +1960,7 @@ dependencies = [
  "regex",
  "rfd",
  "serde",
+ "serde_json",
  "similar",
  "syntect",
  "tree-sitter",

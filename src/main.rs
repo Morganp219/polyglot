@@ -14,6 +14,7 @@ mod highlight;
 mod syntax_tree;
 mod icons;
 mod terminal;
+mod lsp;
 mod workspace;
 
 use std::path::PathBuf;
