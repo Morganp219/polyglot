@@ -14,6 +14,7 @@ mod forge;
 mod git;
 mod highlight;
 mod icons;
+mod terminal;
 mod workspace;
 
 use std::path::PathBuf;

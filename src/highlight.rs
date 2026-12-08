@@ -10,7 +10,7 @@ use eframe::egui::{self, text::LayoutJob, Color32, FontId, TextFormat};
 use syntect::highlighting::{
     FontStyle, HighlightState, Highlighter as SynHighlighter, RangedHighlightIterator, Theme,
 };
-use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 use two_face::theme::LazyThemeSet;
 
 /// Files bigger than this are shown without colors to keep editing smooth.
@@ -56,6 +56,133 @@ pub fn user_syntax_dir() -> Option<std::path::PathBuf> {
     Some(base.join("polyglot").join("syntaxes"))
 }
 
+/// bat's grammars plus Polyglot's own (`assets/syntaxes`), baked by build.rs.
+pub fn bundled_syntaxes() -> SyntaxSet {
+    static DUMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/syntaxes.packdump"));
+    syntect::dumps::from_uncompressed_data(DUMP).expect("bundled grammar dump")
+}
+
+/// Colors for identifiers that a grammar leaves unscoped. Many grammars only scope
+/// keywords, strings and comments, which makes type names and calls look random:
+/// colored in one language (or line) and plain in the next. For those leftovers we
+/// guess like an editor without a language server would: `name(` is a call,
+/// `CamelCase` is a type, `ALL_CAPS` is a constant, and the word after `fn`/`def`/
+/// `class`… is a definition. Colors come from the theme, so every theme still rules.
+struct Fallback {
+    fg: Color32,
+    // (color, italic) as the theme draws a real function / type / constant.
+    func: Option<(Color32, bool)>,
+    ty: Option<(Color32, bool)>,
+    constant: Option<(Color32, bool)>,
+}
+
+/// Languages where the guesses above would be wrong (capitalized variables, bare
+/// words that are commands or data, config files).
+const NO_FALLBACK: &[&str] = &[
+    "shell", "makefile", "dockerfile", "powershell", "batch", "erlang", "prolog", "yaml", "json", "toml", "ini",
+    "csv", "tsv", "diff", "git", "nginx", "apache", "log", "cmake", "sql", "lisp", "clojure", "scheme", "racket",
+    "fish", "nushell", "awk", "sed", "dotenv", "ssh", "hosts", "fstab", "crontab", "xml", "plist", "properties",
+    "requirements", "cabal", "gn", "env",
+];
+
+impl Fallback {
+    fn new(theme: &Theme, syntax: &SyntaxReference) -> Option<Self> {
+        let top = syntax.scope.build_string();
+        if !top.starts_with("source.") || NO_FALLBACK.iter().any(|w| top.contains(w)) {
+            return None;
+        }
+        let hl = SynHighlighter::new(theme);
+        let fg = to_color(hl.get_default().foreground);
+        let pick = |cands: &[&str]| {
+            cands.iter().find_map(|c| {
+                let stack = [syntax.scope, Scope::new(c).ok()?];
+                let style = hl.style_for_stack(&stack);
+                let col = to_color(style.foreground);
+                (col != fg).then_some((col, style.font_style.contains(FontStyle::ITALIC)))
+            })
+        };
+        Some(Self {
+            fg,
+            func: pick(&["variable.function", "entity.name.function", "support.function", "meta.function-call"]),
+            ty: pick(&["support.type", "entity.name.type", "entity.name.class", "storage.type"]),
+            constant: pick(&["variable.other.constant", "constant.other", "constant.language"]),
+        })
+    }
+
+    /// Split an unscoped piece of `line` (at `start..end`) into colored words.
+    fn split(&self, line: &str, start: usize, end: usize, out: &mut Vec<Span>) {
+        let bytes = line.as_bytes();
+        let is_word = |b: u8| b == b'_' || b.is_ascii_alphanumeric();
+        let mut i = start;
+        let mut run = start; // start of the pending plain run
+        let flush = |out: &mut Vec<Span>, from: usize, to: usize, (color, italic): (Color32, bool)| {
+            if to > from {
+                out.push(Span { len: to - from, color, italic, underline: false });
+            }
+        };
+        while i < end {
+            let b = bytes[i];
+            let at_word = (b == b'_' || b.is_ascii_alphabetic()) && (i == 0 || !is_word(bytes[i - 1]));
+            if !at_word {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < end && is_word(bytes[j]) {
+                j += 1;
+            }
+            // The word may run past this piece (only if the grammar split it, which it shouldn't).
+            if j == end && end < bytes.len() && is_word(bytes[end]) {
+                break;
+            }
+            let word = &line[i..j];
+            let color = self.classify(line, i, j, word);
+            if let Some(c) = color {
+                flush(out, run, i, (self.fg, false));
+                flush(out, i, j, c);
+                run = j;
+            }
+            i = j;
+        }
+        flush(out, run, end, (self.fg, false));
+    }
+
+    fn classify(&self, line: &str, start: usize, end: usize, word: &str) -> Option<(Color32, bool)> {
+        let before = line[..start].trim_end();
+        let prev_word = before.rsplit(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).next().unwrap_or("");
+        let after = line[end..].trim_start();
+        let first = word.as_bytes()[0];
+        if before.len() < start && matches!(prev_word, "fn" | "def" | "func" | "fun" | "function" | "sub" | "proc" | "method" | "macro") {
+            return self.func;
+        }
+        if before.len() < start && matches!(prev_word, "class" | "struct" | "interface" | "trait" | "enum" | "type" | "data" | "newtype" | "record" | "protocol" | "union" | "object" | "module" | "impl" | "extends" | "implements" | "new") && first.is_ascii_uppercase() {
+            return self.ty;
+        }
+        let call = after.starts_with('(') || after.starts_with("!(") || after.starts_with("::<");
+        if call && before.ends_with('.') {
+            return self.func; // obj.Method(…)
+        }
+        if word.len() > 1 && first.is_ascii_uppercase() && word.bytes().all(|b| b == b'_' || b.is_ascii_uppercase() || b.is_ascii_digit()) {
+            return self.constant;
+        }
+        if first.is_ascii_uppercase() && word.bytes().any(|b| b.is_ascii_lowercase()) {
+            return self.ty;
+        }
+        if call {
+            return self.func;
+        }
+        None
+    }
+}
+
+/// True when the scopes say nothing about the text (only the language, `meta.*` or punctuation).
+fn is_bare(stack: &[Scope]) -> bool {
+    stack.iter().all(|s| {
+        let n = s.build_string();
+        n.starts_with("source.") || n.starts_with("meta.") || n.starts_with("punctuation.")
+    })
+}
+
 fn hash_of<T: Hash + ?Sized>(t: &T) -> u64 {
     let mut h = DefaultHasher::new();
     t.hash(&mut h);
@@ -68,7 +195,7 @@ pub fn to_color(c: syntect::highlighting::Color) -> Color32 {
 
 impl Highlighting {
     pub fn new() -> Self {
-        let mut syntaxes = two_face::syntax::extra_newlines();
+        let mut syntaxes = bundled_syntaxes();
         // Extra grammars: drop any .sublime-syntax file into the user syntax folder.
         if let Some(dir) = user_syntax_dir().filter(|d| d.is_dir()) {
             let mut b = syntaxes.clone().into_builder();
@@ -193,6 +320,7 @@ impl Highlighting {
                 .find_syntax_by_name(syntax_name)
                 .unwrap_or_else(|| self.syntaxes.find_syntax_plain_text());
             let hl = SynHighlighter::new(theme);
+            let fallback = Fallback::new(theme, syntax);
             let mut state = (
                 ParseState::new(syntax),
                 HighlightState::new(&hl, ScopeStack::new()),
@@ -209,14 +337,34 @@ impl Highlighting {
                         reuse = false;
                         let start = state.clone();
                         let ops = state.0.parse_line(line, &self.syntaxes).unwrap_or_default();
-                        let spans = RangedHighlightIterator::new(&mut state.1, &ops, line, &hl)
-                            .map(|(style, _, range)| Span {
-                                len: range.len(),
-                                color: to_color(style.foreground),
-                                italic: style.font_style.contains(FontStyle::ITALIC),
-                                underline: style.font_style.contains(FontStyle::UNDERLINE),
-                            })
-                            .collect();
+                        // Where the scope stack is bare, so the fallback may color words.
+                        let mut bare_from = Vec::new(); // (byte offset, bare from here on)
+                        if fallback.is_some() {
+                            let mut path = state.1.path.clone();
+                            bare_from.push((0, is_bare(path.as_slice())));
+                            for (i, op) in &ops {
+                                let _ = path.apply(op);
+                                bare_from.push((*i, is_bare(path.as_slice())));
+                            }
+                        }
+                        let bare_at = |pos: usize| {
+                            bare_from.iter().rev().find(|(i, _)| *i <= pos).is_some_and(|(_, b)| *b)
+                        };
+                        let mut spans = Vec::new();
+                        for (style, _, range) in RangedHighlightIterator::new(&mut state.1, &ops, line, &hl) {
+                            let color = to_color(style.foreground);
+                            match &fallback {
+                                Some(fb) if color == fb.fg && style.font_style.is_empty() && bare_at(range.start) => {
+                                    fb.split(line, range.start, range.end, &mut spans)
+                                }
+                                _ => spans.push(Span {
+                                    len: range.len(),
+                                    color,
+                                    italic: style.font_style.contains(FontStyle::ITALIC),
+                                    underline: style.font_style.contains(FontStyle::UNDERLINE),
+                                }),
+                            }
+                        }
                         LineCache { hash: h, start, end: state.clone(), spans }
                     }
                 };
@@ -262,6 +410,62 @@ mod tests {
         }
         assert_eq!(h.detect(Some(Path::new("script")), "#!/usr/bin/env python3\n"), "Python");
     }
+    /// Colors of each word in `text`, highlighted with `syntax` in Catppuccin Mocha.
+    fn word_colors(h: &Highlighting, syntax: &str, text: &str) -> Vec<(String, Color32)> {
+        let job = h.layout(&mut DocHighlight::default(), syntax, "Catppuccin Mocha", text, FontId::monospace(14.0), f32::INFINITY);
+        let mut out = Vec::new();
+        for sec in &job.sections {
+            let piece = &job.text[sec.byte_range.start.0..sec.byte_range.end.0];
+            for w in piece.split(|c: char| !(c == '_' || c.is_alphanumeric())).filter(|w| !w.is_empty()) {
+                out.push((w.to_string(), sec.format.color));
+            }
+        }
+        out
+    }
+
+    fn color_of(words: &[(String, Color32)], w: &str) -> Vec<Color32> {
+        words.iter().filter(|(x, _)| x == w).map(|(_, c)| *c).collect()
+    }
+
+    #[test]
+    fn swift_types_and_calls_are_colored() {
+        let h = Highlighting::new();
+        let fg = to_color(h.theme("Catppuccin Mocha").settings.foreground.unwrap());
+        let src = "protocol Shape { var area: Double { get } }\n\nstruct Circle: Shape {\n    let r: Double\n    var area: Double { .pi * r * r }\n}\n\nlet shapes: [Shape] = [Circle(r: 1), Circle(r: 2.5)]\nprint(shapes.map(\\.area).reduce(0, +))\n";
+        let w = word_colors(&h, "Swift", src);
+        let double = color_of(&w, "Double")[0];
+        assert_ne!(double, fg);
+        // Every use of a type is colored, and uses look the same as `Double`.
+        for t in ["Shape", "Circle"] {
+            let cs = color_of(&w, t);
+            assert!(cs.iter().all(|c| *c != fg), "{t}: {cs:?}");
+            assert!(cs[1..].iter().all(|c| *c == double), "{t} uses: {cs:?}");
+        }
+        for f in ["print", "map", "reduce"] {
+            assert!(color_of(&w, f).iter().all(|c| *c != fg && *c != double), "{f}");
+        }
+    }
+
+    #[test]
+    fn fallback_colors_calls_and_types_in_sparse_grammars() {
+        let h = Highlighting::new();
+        let fg = to_color(h.theme("Catppuccin Mocha").settings.foreground.unwrap());
+        let w = word_colors(&h, "Julia", "function mean(xs)\n    sum(xs) / length(xs)\nend\nprintln(mean([1, 2]))\n");
+        for f in ["sum", "length", "println"] {
+            assert!(color_of(&w, f).iter().all(|c| *c != fg), "{f}");
+        }
+        assert!(color_of(&w, "xs")[1..].iter().all(|c| *c == fg), "plain variables stay plain: {w:?}");
+        // Strings and comments are never touched.
+        let w = word_colors(&h, "Python", "# Call(me)\nx = \"Foo(bar)\"\n");
+        let comment = color_of(&w, "Call")[0];
+        assert_eq!(color_of(&w, "me")[0], comment);
+        let s = color_of(&w, "Foo")[0];
+        assert_eq!(color_of(&w, "bar")[0], s);
+        // Shell words are left alone.
+        let w = word_colors(&h, "Bourne Again Shell (bash)", "echo Hello World\n");
+        assert_eq!(color_of(&w, "Hello"), color_of(&w, "World"));
+    }
+
     #[test]
     fn incremental_highlight_matches_full() {
         let h = Highlighting::new();

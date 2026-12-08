@@ -2,6 +2,8 @@
 
 A fast, native code editor written in Rust. No Electron, no web view: the whole UI is drawn with [egui](https://github.com/emilk/egui), and highlighting uses Sublime Text / TextMate grammars through [syntect](https://github.com/trishume/syntect) and bat's grammar collection ([two-face](https://github.com/CosmicHorrorDev/two-face)).
 
+This project is a test of Claude Code's Project System.
+
 ![Polyglot editing Rust](docs/screenshots/1-rust.png)
 
 ## Its own look
@@ -20,6 +22,8 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **Editing helpers**: auto-indent, Tab / Shift+Tab block indent, toggle comment for each language, move / duplicate / delete lines, find in file.
 - Incremental highlighting: only lines from the first edit onward are re-parsed, so large files stay smooth.
 - **Build a feature** (`Ctrl/Cmd+Shift+B` or the sparkle button): describe a feature in plain words and Polyglot builds it into itself. It runs your installed [Claude Code](https://claude.com/claude-code) on Polyglot's own source, rebuilds, commits the change on its own `feature/…` branch, and restarts into the new version with your files reopened. Every feature can be undone from the same window. Needs Claude Code (signed in), Rust, and a Git checkout of Polyglot.
+- Consistent colors even where a grammar is sparse: identifiers a grammar leaves unscoped get the theme's call, type or constant color (`name(`, `CamelCase`, `ALL_CAPS`, the name after `fn`/`def`/`class`). Off for shells and config formats, where those guesses would be wrong.
+- Polyglot's own grammars live in `assets/syntaxes` and replace bat's version of the same language (Swift so far). `build.rs` bakes them into the binary.
 - Auto save, word wrap, zoom, CRLF preserved on save, settings remembered between runs.
 
 ## Build and run
