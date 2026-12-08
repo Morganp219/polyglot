@@ -17,6 +17,7 @@ use crate::icons::{self, Icon};
 use crate::highlight::{to_color, DocHighlight, Highlighting};
 use crate::terminal::{PanelAction, Terminal};
 use crate::git::{self, Kind, LineMark};
+use crate::lsp::{self, Lsp};
 use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspace};
 
 // ------------------------------------------------------------------ settings
@@ -36,6 +37,8 @@ pub struct Settings {
     pub show_claude: bool,
     pub claude_mode: claude::Mode,
     pub claude_path: Option<String>,
+    /// Language servers for completions, go to definition, hover and diagnostics.
+    pub lsp: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -52,6 +55,7 @@ impl Default for Settings {
             show_claude: false,
             claude_mode: claude::Mode::Ask,
             claude_path: None,
+            lsp: true,
         }
     }
 }
@@ -63,7 +67,9 @@ pub struct Doc {
     path: Option<PathBuf>,
     title: String,
     text: String,
-    saved: String,
+    /// Fingerprint of the text on disk, used for the unsaved-changes dot.
+    /// (A full second copy of every open file would double its memory.)
+    saved: Saved,
     syntax: String,
     hl: DocHighlight,
     /// Selection to apply on the next frame (char indices) + whether to scroll there.
@@ -71,14 +77,37 @@ pub struct Doc {
     cursor: (usize, usize),
     line_ending_crlf: bool,
     last_edit: f64,
+    /// Undo history depth chosen for this file's size (0 = not set yet).
+    undo_limit: usize,
     /// Committed version of the file (for change markers), loaded lazily.
     head: Option<Option<String>>,
     marks: (u64, Vec<Option<LineMark>>),
 }
 impl Doc {
     fn dirty(&self) -> bool {
-        self.text != self.saved
+        self.saved.len != self.text.len() || self.saved != Saved::of(&self.text)
     }
+}
+
+/// Length + hash of a saved text. Comparing lengths first keeps `dirty()` cheap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Saved {
+    len: usize,
+    hash: u64,
+}
+impl Saved {
+    fn of(text: &str) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        Self { len: text.len(), hash: h.finish() }
+    }
+}
+
+/// Undo snapshots are full copies of the file, so big files get fewer of them.
+fn undo_limit_for(len: usize) -> usize {
+    const BUDGET: usize = 32 * 1024 * 1024;
+    (BUDGET / len.max(1)).clamp(10, 100)
 }
 
 // ------------------------------------------------------------------ commands
@@ -93,6 +122,7 @@ enum Cmd {
     ToggleClaude, ClaudeNewChat, ClaudeAddSelection, ClaudeSetPath,
     ToggleTerminal, NewTerminal, KillTerminal, ClearTerminal,
     ShowGit, GitCommit, GitPull, GitPush, GitRefresh, GitStageAll,
+    TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -105,6 +135,7 @@ const ALT_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::ALT };
 /// The terminal keeps Ctrl+` on every platform, like other editors.
 const CTRL: Modifiers = Modifiers::CTRL;
 const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::CTRL };
+const NONE: Modifiers = Modifiers::NONE;
 
 /// (command, palette label, shortcut). Order matters for shortcut matching (more modifiers first).
 const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
@@ -127,6 +158,7 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::MoveLineUp, "Edit: Move Line Up", sc(ALT, Key::ArrowUp)),
     (Cmd::MoveLineDown, "Edit: Move Line Down", sc(ALT, Key::ArrowDown)),
     (Cmd::ToggleWrap, "View: Toggle Word Wrap", sc(ALT, Key::Z)),
+    (Cmd::TriggerSuggest, "Trigger Suggest", sc(CTRL, Key::Space)),
     (Cmd::QuickOpen, "Go to File…", sc(CMD, Key::P)),
     (Cmd::NewFile, "File: New Untitled File", sc(CMD, Key::N)),
     (Cmd::OpenFolder, "File: Open Folder…", sc(CMD, Key::O)),
@@ -161,6 +193,11 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::GitPush, "Git: Push", None),
     (Cmd::GitRefresh, "Git: Refresh", None),
     (Cmd::Quit, "File: Quit", sc(CMD, Key::Q)),
+    (Cmd::GotoDefinition, "Go to Definition", sc(NONE, Key::F12)),
+    (Cmd::NextProblem, "Go to Next Problem", sc(NONE, Key::F8)),
+    (Cmd::LspServers, "Language Servers: Show Installed", None),
+    (Cmd::LspRestart, "Language Servers: Restart", None),
+    (Cmd::ToggleLsp, "Language Servers: Turn On / Off", None),
 ];
 
 // ------------------------------------------------------------------ overlays
@@ -174,6 +211,7 @@ enum PalMode {
     GotoLine,
     TabSize,
     Info { shortcuts: bool },
+    Servers,
 }
 
 #[derive(Clone)]
@@ -263,6 +301,9 @@ struct SearchPanel {
 // ------------------------------------------------------------------ app
 
 pub struct App {
+    /// Last window title sent, so we only send a new one when it changes
+    /// (sending a viewport command every frame keeps the app repainting nonstop).
+    window_title: String,
     hl: Highlighting,
     settings: Settings,
     ws: Option<Workspace>,
@@ -284,6 +325,83 @@ pub struct App {
     claude: ClaudePanel,
     term: Terminal,
     git: GitPanel,
+    lsp: Lsp,
+    completion: Option<Completion>,
+    hover: HoverState,
+}
+
+/// The suggestion list under the cursor.
+struct Completion {
+    doc: Id,
+    path: PathBuf,
+    /// Start of the word being completed (char index).
+    anchor: usize,
+    /// Cursor position the request was sent for; answers for older requests are dropped.
+    req_at: usize,
+    waiting: bool,
+    incomplete: bool,
+    items: Vec<lsp::CompletionItem>,
+    shown: Vec<usize>,
+    sel: usize,
+    prefix: Option<String>,
+    enc: lsp::Enc,
+    scroll: bool,
+}
+
+#[derive(Default)]
+struct HoverState {
+    doc: Option<Id>,
+    at: usize,
+    req: usize,
+    since: f64,
+    requested: bool,
+    text: Option<String>,
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Char index where the identifier ending at `cursor` starts.
+fn word_start(text: &str, cursor: usize) -> usize {
+    let before: Vec<char> = text.chars().take(cursor).collect();
+    let n = before.iter().rev().take_while(|c| is_ident(**c)).count();
+    cursor - n
+}
+
+fn text_hash(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn severity_color(sev: u8) -> Color32 {
+    match sev {
+        1 => Color32::from_rgb(243, 90, 100),
+        2 => Color32::from_rgb(232, 180, 60),
+        3 => Color32::from_rgb(90, 160, 245),
+        _ => Color32::from_gray(140),
+    }
+}
+
+/// Short badge and color for a completion item kind.
+fn completion_badge(kind: u8) -> (&'static str, Color32) {
+    match kind {
+        2 | 3 | 4 => ("ƒ", Color32::from_rgb(198, 160, 246)),
+        5 | 10 => ("◆", Color32::from_rgb(125, 196, 228)),
+        6 => ("x", Color32::from_rgb(125, 196, 228)),
+        7 | 22 => ("C", Color32::from_rgb(238, 190, 110)),
+        8 => ("I", Color32::from_rgb(238, 190, 110)),
+        9 => ("M", Color32::from_rgb(160, 170, 190)),
+        13 | 20 => ("E", Color32::from_rgb(238, 190, 110)),
+        14 => ("k", Color32::from_rgb(243, 139, 168)),
+        15 => ("{}", Color32::from_rgb(166, 218, 149)),
+        17 | 19 => ("▤", Color32::from_rgb(160, 170, 190)),
+        21 => ("π", Color32::from_rgb(250, 179, 135)),
+        25 => ("T", Color32::from_rgb(238, 190, 110)),
+        _ => ("·", Color32::from_rgb(160, 170, 190)),
+    }
 }
 
 impl App {
@@ -313,11 +431,15 @@ impl App {
             theme_applied: String::new(),
             last_accent: Color32::TRANSPARENT,
             allow_quit: false,
+            window_title: String::new(),
             pending_cmds: vec![],
             pending_open: vec![],
             claude,
             term: Terminal::default(),
             git: GitPanel::default(),
+            lsp: Lsp::new(cc.egui_ctx.clone()),
+            completion: None,
+            hover: HoverState::default(),
         };
         let folder = start.folder.clone().or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir())).or_else(|| std::env::current_dir().ok());
         if let Some(f) = &start.file {
@@ -394,7 +516,7 @@ impl App {
             id: Id::new(("doc", self.next_id)),
             path: Some(path.to_path_buf()),
             title,
-            saved: text.clone(),
+            saved: Saved::of(&text),
             text,
             syntax,
             hl: DocHighlight::default(),
@@ -402,6 +524,7 @@ impl App {
             cursor: (1, 1),
             line_ending_crlf: crlf,
             last_edit: 0.0,
+            undo_limit: 0,
             head: None,
             marks: (0, vec![]),
         };
@@ -423,13 +546,14 @@ impl App {
             path: None,
             title: format!("Untitled-{n}"),
             text: String::new(),
-            saved: String::new(),
+            saved: Saved::of(""),
             syntax: "Plain Text".into(),
             hl: DocHighlight::default(),
             jump: Some((0, 0)),
             cursor: (1, 1),
             line_ending_crlf: false,
             last_edit: 0.0,
+            undo_limit: 0,
             head: None,
             marks: (0, vec![]),
         });
@@ -459,8 +583,9 @@ impl App {
         let out = if d.line_ending_crlf { d.text.replace('\n', "\r\n") } else { d.text.clone() };
         match std::fs::write(&path, out) {
             Ok(()) => {
-                d.saved = d.text.clone();
+                d.saved = Saved::of(&d.text);
                 self.git.last = 0.0;
+                self.lsp.saved(&path);
                 if need_path {
                     if let Some(ws) = &mut self.ws {
                         ws.refresh();
@@ -480,7 +605,15 @@ impl App {
             self.modal = Some(Modal::UnsavedClose(i));
             return;
         }
-        self.docs.remove(i);
+        let d = self.docs.remove(i);
+        if let Some(p) = &d.path {
+            if !self.docs.iter().any(|o| o.path.as_ref() == Some(p)) {
+                self.lsp.close(p);
+            }
+        }
+        if self.completion.as_ref().map(|c| c.doc == d.id).unwrap_or(false) {
+            self.completion = None;
+        }
         self.active = match self.active {
             _ if self.docs.is_empty() => None,
             Some(a) if a > i => Some(a - 1),
@@ -564,7 +697,18 @@ impl App {
             Cmd::Revert => {
                 if let Some(i) = self.active {
                     let d = &mut self.docs[i];
-                    d.text = d.saved.clone();
+                    let on_disk = d.path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| {
+                        let raw = String::from_utf8_lossy(&b).into_owned();
+                        if raw.contains("\r\n") { raw.replace("\r\n", "\n") } else { raw }
+                    });
+                    match on_disk {
+                        Some(t) => {
+                            d.saved = Saved::of(&t);
+                            d.text = t;
+                        }
+                        // Not on disk yet (or untitled): revert to empty.
+                        None => d.text.clear(),
+                    }
                 }
             }
             Cmd::QuickOpen => self.open_palette(PalMode::Files, ""),
@@ -573,6 +717,39 @@ impl App {
             Cmd::PickTheme => self.open_palette(PalMode::Themes { original: self.settings.theme.clone() }, ""),
             Cmd::PickLanguage => self.open_palette(PalMode::Languages, ""),
             Cmd::TabSize => self.open_palette(PalMode::TabSize, ""),
+            Cmd::LspServers => self.open_palette(PalMode::Servers, ""),
+            Cmd::LspRestart => {
+                self.lsp.restart();
+                self.completion = None;
+                self.notify("Language servers restarted");
+            }
+            Cmd::ToggleLsp => {
+                self.settings.lsp = !self.settings.lsp;
+                if !self.settings.lsp {
+                    self.lsp.stop_all();
+                    self.completion = None;
+                }
+                self.notify(if self.settings.lsp { "Language servers on" } else { "Language servers off" });
+            }
+            Cmd::TriggerSuggest => {
+                if let Some(i) = self.active {
+                    let at = TextEditStateExt::selection(ctx, self.docs[i].id).1;
+                    if !self.request_completion(i, at, None) {
+                        self.notify("No language server for this file");
+                    }
+                }
+            }
+            Cmd::GotoDefinition => {
+                if let Some(i) = self.active {
+                    let d = &self.docs[i];
+                    let at = TextEditStateExt::selection(ctx, d.id).1;
+                    let ok = d.path.as_ref().map(|p| self.lsp.definition(p, &d.text, at)).unwrap_or(false);
+                    if !ok {
+                        self.notify("No language server for this file");
+                    }
+                }
+            }
+            Cmd::NextProblem => self.next_problem(ctx),
             Cmd::ShowLanguages | Cmd::Shortcuts => self.open_palette(PalMode::Info { shortcuts: cmd == Cmd::Shortcuts }, ""),
             Cmd::Find => {
                 let sel = self.selected_text(ctx);
@@ -786,7 +963,7 @@ impl App {
                                 if d.dirty() { continue; }
                                 if let Some(t) = d.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
                                     let t = t.replace("\r\n", "\n");
-                                    if t != d.text { d.text = t.clone(); d.saved = t; }
+                                    if t != d.text { d.saved = Saved::of(&t); d.text = t; }
                                 }
                                 d.head = None;
                             }
@@ -1036,14 +1213,15 @@ impl App {
             let Some(p) = &d.path else { continue };
             let Ok(raw) = std::fs::read_to_string(p) else { continue };
             let text = if raw.contains("\r\n") { raw.replace("\r\n", "\n") } else { raw };
-            if text == d.saved {
+            if text == d.text {
                 continue;
             }
-            if d.dirty() {
+            let on_disk = Saved::of(&text);
+            if !d.dirty() {
+                d.saved = on_disk;
+                d.text = text;
+            } else if on_disk != d.saved {
                 conflicts.push(d.title.clone());
-            } else {
-                d.text = text.clone();
-                d.saved = text;
             }
         }
         if !conflicts.is_empty() {
@@ -1185,6 +1363,26 @@ impl App {
                     items.push((0, item(format!("{n}"), "spaces per indent".into(), hint, vec![], PalAction::TabSize(n))));
                 }
             }
+            PalMode::Servers => {
+                let running = self.lsp.running();
+                for (lang, spec, known) in self.lsp.report() {
+                    let (detail, hint) = match &spec {
+                        Some(s) => {
+                            let on = running.iter().any(|r| r.0 == s.name);
+                            (s.cmd.display().to_string(), if on { "running".to_string() } else { "installed".to_string() })
+                        }
+                        None if known.is_empty() => continue,
+                        None => (format!("not installed · install {}", known.join(" or ")), String::new()),
+                    };
+                    let label = match &spec { Some(s) => format!("{lang}  ·  {}", s.name), None => lang.to_string() };
+                    if let Some((score, m)) = fuzzy(&q, &label) {
+                        items.push((score + if spec.is_some() { 1000 } else { 0 }, item(label, detail, hint, m, PalAction::None)));
+                    }
+                }
+                if q.is_empty() {
+                    items.sort_by(|a, b| b.0.cmp(&a.0));
+                }
+            }
             PalMode::Info { shortcuts } => {
                 if *shortcuts {
                     for (cmd, label, shortcut) in COMMANDS {
@@ -1254,6 +1452,7 @@ impl App {
             PalMode::TabSize => "Select Tab Size",
             PalMode::Info { shortcuts: true } => "Keyboard shortcuts (type to filter)",
             PalMode::Info { shortcuts: false } => "Languages with syntax highlighting (type to filter)",
+            PalMode::Servers => "Language servers found on this computer (type to filter)",
         };
         let mut clicked_outside = false;
         let resp = egui::Area::new(Id::new("palette"))
@@ -1818,8 +2017,10 @@ impl App {
         let unit = self.indent_unit();
         let settings = self.settings.clone();
         let git_root = self.git.root.clone();
+        let ws_root = self.ws.as_ref().map(|w| w.root.clone());
         let hl = &self.hl;
         let d = &mut self.docs[i];
+        let path = d.path.clone();
         let font = FontId::monospace(settings.font_size);
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let line_count = d.text.split('\n').count();
@@ -1834,8 +2035,45 @@ impl App {
             scroll_to = Some(edit_ops::line_col(&d.text, b.max(a)).0);
         }
 
-        // Tab / Shift+Tab: indent with spaces, block indent for multi-line selections.
+        // Keys for the suggestion list come before the editor and the Tab handling below.
         let focused = ui.memory(|m| m.has_focus(d.id));
+        let mut accept = None;
+        if focused && self.palette.is_none() {
+            let mut close = false;
+            if let Some(cp) = self.completion.as_mut().filter(|c| c.doc == d.id && !c.shown.is_empty()) {
+                let (down, up, enter, esc) = ui.input_mut(|inp| {
+                    (
+                        inp.consume_key(Modifiers::NONE, Key::ArrowDown),
+                        inp.consume_key(Modifiers::NONE, Key::ArrowUp),
+                        inp.consume_key(Modifiers::NONE, Key::Enter) || inp.consume_key(Modifiers::NONE, Key::Tab),
+                        inp.consume_key(Modifiers::NONE, Key::Escape),
+                    )
+                });
+                let n = cp.shown.len();
+                if down {
+                    cp.sel = (cp.sel + 1) % n;
+                    cp.scroll = true;
+                }
+                if up {
+                    cp.sel = (cp.sel + n - 1) % n;
+                    cp.scroll = true;
+                }
+                if enter {
+                    accept = Some(cp.shown[cp.sel]);
+                }
+                close = esc;
+            }
+            if close {
+                self.completion = None;
+            }
+        }
+        if let Some(k) = accept {
+            if let Some(cp) = self.completion.take() {
+                accept_completion(ui.ctx(), d, &cp, k);
+            }
+        }
+
+        // Tab / Shift+Tab: indent with spaces, block indent for multi-line selections.
         if focused && self.palette.is_none() {
             let (tab, shift_tab) = ui.input_mut(|inp| (inp.consume_key(Modifiers::NONE, Key::Tab), inp.consume_key(Modifiers::SHIFT, Key::Tab)));
             if tab || shift_tab {
@@ -1865,6 +2103,16 @@ impl App {
             // Tracked repo but file not in HEAD: everything is new
             Some(None) if git_root.is_some() && d.path.is_some() => vec![Some(LineMark::Added); line_count],
             _ => vec![],
+        };
+        let diag_lines: HashMap<u32, u8> = {
+            let mut m = HashMap::new();
+            if let Some(list) = path.as_ref().and_then(|p| self.lsp.diags.get(p)) {
+                for dg in list.iter().filter(|dg| dg.severity <= 2) {
+                    let e = m.entry(dg.range.0.line).or_insert(9);
+                    *e = (*e).min(dg.severity);
+                }
+            }
+            m
         };
         let prev_len = d.text.len();
         let mut scroll = ScrollArea::both().id_salt(d.id.with("scroll")).auto_shrink(false);
@@ -1899,7 +2147,11 @@ impl App {
                 if !settings.word_wrap {
                     for ln in first..last {
                         let y = gutter_rect.top() + 2.0 + ln as f32 * row_h;
-                        let color = if ln + 1 == cursor_line { accent } else { gutter_fg.gamma_multiply(0.8) };
+                        let color = match diag_lines.get(&(ln as u32)) {
+                            Some(sev) => severity_color(*sev),
+                            None if ln + 1 == cursor_line => accent,
+                            None => gutter_fg.gamma_multiply(0.8),
+                        };
                         ui.painter().text(egui::pos2(gutter_rect.right() - 16.0, y), egui::Align2::RIGHT_TOP, (ln + 1).to_string(), font.clone(), color);
                         if let Some(Some(m)) = marks.get(ln) {
                             let x = gutter_rect.right() - 7.0;
@@ -1918,6 +2170,16 @@ impl App {
                 let syntax = d.syntax.clone();
                 let theme_name = settings.theme.clone();
                 let wrap = settings.word_wrap;
+                if d.undo_limit == 0 || undo_limit_for(d.text.len()) * 2 < d.undo_limit {
+                    // Set (or shrink, if the file grew a lot) the undo depth before egui records history.
+                    let limit = undo_limit_for(d.text.len());
+                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), d.id).unwrap_or_default();
+                    let mut undo_settings = egui::util::undoer::Settings::default();
+                    undo_settings.max_undos = limit;
+                    st.set_undoer(egui::util::undoer::Undoer::with_settings(undo_settings));
+                    st.store(ui.ctx(), d.id);
+                    d.undo_limit = limit;
+                }
                 let cache = &mut d.hl;
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
                     let job = hl.layout(cache, &syntax, &theme_name, buf.as_str(), font.clone(), if wrap { wrap_width } else { f32::INFINITY });
@@ -1937,6 +2199,7 @@ impl App {
             .inner
         });
         ui.ctx().data_mut(|m| m.insert_temp(d.id.with("offset"), out.state.clamped_offset().y));
+        let viewport = out.inner_rect;
         let te = out.inner;
         if te.response.changed() {
             d.last_edit = ui.input(|i| i.time);
@@ -1956,6 +2219,215 @@ impl App {
         if let Some(r) = te.cursor_range {
             d.cursor = edit_ops::line_col(&d.text, r.primary.index.0);
         }
+
+        // ---- Language server: sync, suggestions, squiggles, hover
+        let cursor_now = te.cursor_range.map(|r| r.primary.index.0);
+        let mut want_completion: Option<(usize, Option<char>)> = None;
+        if settings.lsp {
+            if let Some(p) = &path {
+                self.lsp.sync(p, &d.syntax, &d.text, text_hash(&d.text), ws_root.as_deref());
+            }
+        }
+        if let (Some(p), Some(c)) = (&path, cursor_now) {
+            if te.response.changed() && self.lsp.attached(p) {
+                let typed = if d.text.len() > prev_len && c > 0 { d.text.chars().nth(c - 1) } else { None };
+                let open = self.completion.as_ref().filter(|cp| cp.doc == d.id);
+                match typed {
+                    Some(ch) if !is_ident(ch) && self.lsp.trigger_chars(p).contains(&ch) => want_completion = Some((c, Some(ch))),
+                    Some(ch) if is_ident(ch) => match open {
+                        None if word_start(&d.text, c) == c - 1 => want_completion = Some((c, None)),
+                        Some(cp) if cp.incomplete && !cp.waiting => want_completion = Some((c, None)),
+                        _ => {}
+                    },
+                    Some(_) => self.completion = None,
+                    None => {}
+                }
+            }
+        }
+        // Keep the list filtered to the word being typed; close it when the cursor leaves the word.
+        let mut close = false;
+        if let Some(cp) = self.completion.as_mut().filter(|cp| cp.doc == d.id) {
+            match cursor_now {
+                Some(c) if c >= cp.anchor => {
+                    let prefix: String = d.text.chars().skip(cp.anchor).take(c - cp.anchor).collect();
+                    if !prefix.chars().all(is_ident) {
+                        close = true;
+                    } else if cp.prefix.as_deref() != Some(prefix.as_str()) && !cp.waiting {
+                        refilter(cp, &prefix);
+                        cp.prefix = Some(prefix);
+                        close = cp.shown.is_empty() && !cp.incomplete;
+                    }
+                }
+                _ => close = true,
+            }
+        }
+        if close {
+            self.completion = None;
+        }
+
+        let galley = te.galley.clone();
+        let gpos = te.galley_pos;
+        let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        let painter = ui.painter_at(viewport);
+        // Squiggles under problems (hints stay quiet, they show on hover)
+        let diags: Vec<lsp::Diag> = path.as_ref().and_then(|p| self.lsp.diags.get(p)).cloned().unwrap_or_default();
+        let enc = path.as_ref().map(|p| self.lsp.encoding(p)).unwrap_or(lsp::Enc::Utf16);
+        let li = if diags.is_empty() { None } else { Some(lsp::LineIndex::new(&d.text)) };
+        let total_chars = if diags.is_empty() { 0 } else { d.text.chars().count() };
+        let diag_span = |dg: &lsp::Diag| -> (usize, usize) {
+            let li = li.as_ref().unwrap();
+            let s = li.to_char(&d.text, dg.range.0, enc);
+            let e = li.to_char(&d.text, dg.range.1, enc).min(li.line_end(s, total_chars)).max(s);
+            (s, e)
+        };
+        let mut order: Vec<&lsp::Diag> = diags.iter().filter(|dg| dg.severity <= 3).collect();
+        order.sort_by_key(|dg| std::cmp::Reverse(dg.severity));
+        for dg in order {
+            let (s, e) = diag_span(dg);
+            let a = galley.pos_from_cursor(CCursor::new(s)).translate(gpos.to_vec2());
+            if a.bottom() < viewport.top() || a.top() > viewport.bottom() {
+                continue;
+            }
+            let mut x1 = a.left() + char_w;
+            if e > s {
+                let b = galley.pos_from_cursor(CCursor::new(e)).translate(gpos.to_vec2());
+                if (b.top() - a.top()).abs() < 1.0 {
+                    x1 = b.left().max(x1);
+                }
+            }
+            squiggle(&painter, a.left(), x1, a.bottom() - 1.0, severity_color(dg.severity));
+        }
+
+        // Hover: ask the server after the pointer rests on a word for a moment.
+        let now = ui.input(|inp| inp.time);
+        let pointer = ui.input(|inp| inp.pointer.hover_pos());
+        let typing = ui.input(|inp| inp.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))));
+        let hovered_char = pointer.filter(|pt| viewport.contains(*pt) && te.response.hovered() && !typing).and_then(|pt| {
+            let rel = pt - gpos;
+            let cc = galley.cursor_from_pos(rel);
+            let r = galley.pos_from_cursor(cc);
+            if rel.y < r.top() - 1.0 || rel.y > r.bottom() + 1.0 {
+                return None;
+            }
+            let idx = if rel.x < r.left() { cc.index.0.saturating_sub(1) } else { cc.index.0 };
+            let ch = d.text.chars().nth(idx)?;
+            (!ch.is_whitespace()).then_some(idx)
+        });
+        match hovered_char {
+            Some(h) => {
+                let start = if d.text.chars().nth(h).map(is_ident).unwrap_or(false) { word_start(&d.text, h + 1) } else { h };
+                if self.hover.doc != Some(d.id) || self.hover.at != start {
+                    self.hover = HoverState { doc: Some(d.id), at: start, req: h, since: now, requested: false, text: None };
+                }
+                let wait = 0.45 - (now - self.hover.since);
+                if wait > 0.0 {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                } else if !self.hover.requested {
+                    self.hover.requested = true;
+                    self.hover.req = h;
+                    if let Some(p) = &path {
+                        self.lsp.hover(p, &d.text, h);
+                    }
+                }
+            }
+            None => self.hover.doc = None,
+        }
+        if self.hover.doc == Some(d.id) && now - self.hover.since >= 0.45 && self.completion.is_none() {
+            let h = self.hover.req;
+            let here: Vec<&lsp::Diag> = diags.iter().filter(|dg| { let (s, e) = diag_span(dg); s <= h && h < e.max(s + 1) }).collect();
+            let text = self.hover.text.clone().filter(|t| !t.trim().is_empty());
+            if let (Some(pt), true) = (pointer, !here.is_empty() || text.is_some()) {
+                let code_font = FontId::monospace((settings.font_size - 1.0).max(10.0));
+                egui::Area::new(Id::new("lsp-hover")).order(egui::Order::Tooltip).interactable(false).fixed_pos(pt + Vec2::new(10.0, row_h)).show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).inner_margin(10.0).show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        for dg in &here {
+                            ui.horizontal_top(|ui| {
+                                let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 16.0), Sense::hover());
+                                ui.painter().circle_filled(r.center(), 4.0, severity_color(dg.severity));
+                                let src = if dg.source.is_empty() { String::new() } else { format!("  {}", dg.source) };
+                                ui.label(RichText::new(&dg.message).color(ui.visuals().strong_text_color()));
+                                if !src.is_empty() {
+                                    ui.label(RichText::new(src).weak().small());
+                                }
+                            });
+                        }
+                        if let Some(t) = &text {
+                            if !here.is_empty() {
+                                ui.separator();
+                            }
+                            render_markdown(ui, t, &code_font, fg);
+                        }
+                    });
+                });
+            }
+        }
+
+        // The suggestion list, under the start of the word
+        let mut clicked = None;
+        if let Some(cp) = self.completion.as_mut().filter(|cp| cp.doc == d.id && !cp.shown.is_empty()) {
+            let a = galley.pos_from_cursor(CCursor::new(cp.anchor)).translate(gpos.to_vec2());
+            let item_font = FontId::monospace((settings.font_size - 1.0).max(10.0));
+            egui::Area::new(d.id.with("completion")).order(egui::Order::Foreground).fixed_pos(egui::pos2(a.left() - 30.0, a.bottom() + 3.0)).show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(4.0).corner_radius(10.0).show(ui, |ui| {
+                    ui.set_width(460.0);
+                    ScrollArea::vertical().max_height(24.0 * 10.0).min_scrolled_height(24.0 * cp.shown.len().min(10) as f32).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (n, &k) in cp.shown.iter().enumerate() {
+                            let it = &cp.items[k];
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+                            if !ui.is_rect_visible(rect) {
+                                if n == cp.sel && cp.scroll {
+                                    ui.scroll_to_rect(rect, None);
+                                }
+                                continue;
+                            }
+                            if n == cp.sel {
+                                ui.painter().rect_filled(rect, 6.0, accent.gamma_multiply(0.22));
+                                if cp.scroll {
+                                    ui.scroll_to_rect(rect, None);
+                                }
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                            }
+                            let (badge, color) = completion_badge(it.kind);
+                            let b = egui::Rect::from_center_size(rect.left_center() + Vec2::new(14.0, 0.0), Vec2::splat(17.0));
+                            ui.painter().rect_filled(b, 4.0, color.gamma_multiply(0.18));
+                            ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, badge, FontId::proportional(11.0), color);
+                            let label_galley = ui.painter().layout_no_wrap(it.label.clone(), item_font.clone(), ui.visuals().strong_text_color());
+                            let label_w = label_galley.size().x;
+                            ui.painter().galley(egui::pos2(rect.left() + 28.0, rect.center().y - label_galley.size().y / 2.0), label_galley, Color32::WHITE);
+                            if !it.detail.is_empty() {
+                                let room = rect.width() - 28.0 - label_w - 24.0;
+                                let max_chars = (room / 6.5).max(0.0) as usize;
+                                if max_chars > 4 {
+                                    let mut det: String = it.detail.chars().take(max_chars).collect();
+                                    if det.chars().count() < it.detail.chars().count() {
+                                        det.pop();
+                                        det.push('…');
+                                    }
+                                    ui.painter().text(rect.right_center() - Vec2::new(8.0, 0.0), egui::Align2::RIGHT_CENTER, det, FontId::proportional(11.5), ui.visuals().text_color().gamma_multiply(0.55));
+                                }
+                            }
+                            if resp.clicked() {
+                                clicked = Some(k);
+                            }
+                        }
+                    });
+                });
+            });
+            cp.scroll = false;
+        }
+        if let Some(k) = clicked {
+            if let Some(cp) = self.completion.take() {
+                accept_completion(ui.ctx(), d, &cp, k);
+            }
+        }
+        // Cmd/Ctrl+click: go to definition
+        if te.response.clicked() && ui.input(|inp| inp.modifiers.command) && self.lsp.attached(path.as_deref().unwrap_or(Path::new(""))) {
+            self.pending_cmds.push(Cmd::GotoDefinition);
+        }
+
         if !ui.memory(|m| m.focused().is_some()) && self.palette.is_none() && self.modal.is_none() && self.find.is_none() {
             ui.memory_mut(|m| m.request_focus(d.id));
         }
@@ -1968,6 +2440,90 @@ impl App {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
             }
         }
+        if let Some((at, trigger)) = want_completion {
+            self.request_completion(i, at, trigger);
+        }
+    }
+
+    fn request_completion(&mut self, i: usize, at: usize, trigger: Option<char>) -> bool {
+        let d = &self.docs[i];
+        let Some(p) = d.path.clone() else { return false };
+        if !self.settings.lsp || !self.lsp.completion(&p, &d.text, at, trigger) {
+            return false;
+        }
+        let anchor = word_start(&d.text, at);
+        let prev = self.completion.take().filter(|c| c.doc == d.id && c.anchor == anchor);
+        let (items, shown) = prev.map(|c| (c.items, c.shown)).unwrap_or_default();
+        self.completion = Some(Completion {
+            doc: d.id,
+            enc: self.lsp.encoding(&p),
+            path: p,
+            anchor,
+            req_at: at,
+            waiting: true,
+            incomplete: false,
+            items,
+            shown,
+            sel: 0,
+            prefix: None,
+            scroll: true,
+        });
+        true
+    }
+
+    fn on_lsp(&mut self, ev: lsp::Event) {
+        match ev {
+            lsp::Event::Completion { path, at, items, incomplete, enc } => {
+                if let Some(cp) = self.completion.as_mut().filter(|c| c.path == path && c.req_at == at) {
+                    cp.items = items;
+                    cp.incomplete = incomplete;
+                    cp.enc = enc;
+                    cp.waiting = false;
+                    cp.prefix = None;
+                    cp.sel = 0;
+                    if cp.items.is_empty() {
+                        self.completion = None;
+                    }
+                }
+            }
+            lsp::Event::Definition { locations, enc } => match locations.first() {
+                None => self.notify("No definition found"),
+                Some((p, pos)) => {
+                    if let Some(idx) = self.open_file(p) {
+                        let t = &self.docs[idx].text;
+                        let c = lsp::LineIndex::new(t).to_char(t, *pos, enc);
+                        self.docs[idx].jump = Some((c, c));
+                    }
+                }
+            },
+            lsp::Event::Hover { path, at, text } => {
+                let active_path = self.active.and_then(|i| self.docs[i].path.clone());
+                if self.hover.req == at && active_path.as_deref() == Some(path.as_path()) {
+                    self.hover.text = Some(text);
+                }
+            }
+            lsp::Event::Message(m) => self.notify(m),
+        }
+    }
+
+    fn next_problem(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.active else { return };
+        let d = &self.docs[i];
+        let Some(list) = d.path.as_ref().and_then(|p| self.lsp.diags.get(p)) else {
+            self.notify("No problems in this file");
+            return;
+        };
+        let enc = self.lsp.encoding(d.path.as_ref().unwrap());
+        let li = lsp::LineIndex::new(&d.text);
+        let mut v: Vec<(usize, &lsp::Diag)> = list.iter().filter(|dg| dg.severity <= 3).map(|dg| (li.to_char(&d.text, dg.range.0, enc), dg)).collect();
+        v.sort_by_key(|x| (x.0, x.1.severity));
+        let cur = TextEditStateExt::selection(ctx, d.id).1;
+        let Some((at, dg)) = v.iter().find(|x| x.0 > cur).or(v.first()).map(|(a, dg)| (*a, (*dg).clone())) else {
+            self.notify("No problems in this file");
+            return;
+        };
+        self.docs[i].jump = Some((at, at));
+        self.notify(dg.message.lines().next().unwrap_or("").to_string());
     }
 
     fn welcome_ui(&mut self, ui: &mut Ui) {
@@ -2046,6 +2602,31 @@ impl App {
                     chip(ui, if crlf { "CRLF".into() } else { "LF".into() }, None, "Line endings");
                     if chip(ui, format!("{}:{}", cur.0, cur.1), None, "Go to line") {
                         self.pending_cmds.push(Cmd::GotoLine);
+                    }
+                    if let Some(p) = self.docs[i].path.clone() {
+                        if let Some((name, state)) = self.lsp.status(&p) {
+                            let list = self.lsp.diags.get(&p);
+                            let count = |sev: u8| list.map(|l| l.iter().filter(|d| d.severity == sev).count()).unwrap_or(0);
+                            let (e, w) = (count(1), count(2));
+                            let plural = |n: usize, s: &str| format!("{n} {s}{}", if n == 1 { "" } else { "s" });
+                            let (text, color) = match (e, w) {
+                                (0, 0) => ("No problems".to_string(), Color32::from_rgb(120, 200, 130)),
+                                (0, w) => (plural(w, "warning"), severity_color(2)),
+                                (e, 0) => (plural(e, "error"), severity_color(1)),
+                                (e, w) => (format!("{} · {}", plural(e, "error"), plural(w, "warning")), severity_color(1)),
+                            };
+                            if chip(ui, text, Some(color), "Problems in this file (F8 jumps to the next one)") {
+                                self.pending_cmds.push(Cmd::NextProblem);
+                            }
+                            let busy = state != "ready";
+                            let mut label = if busy { format!("{name} · {state}") } else { name };
+                            if label.chars().count() > 48 {
+                                label = label.chars().take(47).collect::<String>() + "…";
+                            }
+                            if chip(ui, label, Some(if busy { accent.gamma_multiply(0.6) } else { Color32::from_rgb(120, 200, 130) }), "Language server (click to see installed servers)") {
+                                self.pending_cmds.push(Cmd::LspServers);
+                            }
+                        }
                     }
                 }
             });
@@ -2199,8 +2780,8 @@ impl App {
                                 if untracked {
                                     self.close_doc(i, true);
                                 } else if let Ok(t) = std::fs::read_to_string(&p) {
-                                    self.docs[i].text = t.clone();
-                                    self.docs[i].saved = t;
+                                    self.docs[i].saved = Saved::of(&t);
+                                    self.docs[i].text = t;
                                 }
                             }
                             if let Some(ws) = &mut self.ws {
@@ -2377,6 +2958,13 @@ impl TextEditStateExt {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // egui sizes its font atlas to the GPU's max texture side (16384 on Macs), so the
+        // atlas can grow to hundreds of MB in RAM and VRAM. 2048 wide is plenty for text:
+        // when it fills up egui simply clears it and re-rasterizes the glyphs in use.
+        raw_input.max_texture_side = Some(raw_input.max_texture_side.map_or(2048, |m| m.min(2048)));
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
@@ -2403,6 +2991,9 @@ impl eframe::App for App {
 
         self.handle_shortcuts(&ctx);
         self.poll_git(&ctx);
+        for ev in self.lsp.poll() {
+            self.on_lsp(ev);
+        }
 
         // Claude Code: follow the open folder, apply what the background process reported.
         self.claude.set_folder(self.ws.as_ref().map(|w| w.root.clone()));
@@ -2413,7 +3004,10 @@ impl eframe::App for App {
             Some(i) => format!("{}{} — {} — Polyglot", if self.docs[i].dirty() { "● " } else { "" }, self.docs[i].title, self.ws.as_ref().map(|w| w.name()).unwrap_or_default()),
             None => "Polyglot".into(),
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        if title != self.window_title {
+            self.window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
 
         let accent = self.accent_color(&ctx);
         let desk = ctx.global_style().visuals.panel_fill;
@@ -2670,4 +3264,93 @@ impl eframe::App for App {
         }
         eframe::set_value(storage, eframe::APP_KEY, &s);
     }
+}
+
+// ------------------------------------------------------------------ language server helpers
+
+fn refilter(cp: &mut Completion, prefix: &str) {
+    let first = prefix.chars().next().map(|c| c.to_lowercase().to_string());
+    let mut v: Vec<(i32, usize)> = cp
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| {
+            if prefix.is_empty() {
+                return Some((0, i));
+            }
+            if let Some(f) = &first {
+                if !it.filter.to_lowercase().contains(f.as_str()) {
+                    return None;
+                }
+            }
+            fuzzy(prefix, &it.filter).map(|(score, _)| (score, i))
+        })
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| cp.items[a.1].sort.cmp(&cp.items[b.1].sort)));
+    cp.shown = v.into_iter().take(300).map(|x| x.1).collect();
+    cp.sel = cp.shown.iter().position(|&k| cp.items[k].preselect).unwrap_or(0);
+    cp.scroll = true;
+}
+
+fn accept_completion(ctx: &egui::Context, d: &mut Doc, cp: &Completion, k: usize) {
+    let cursor = TextEditStateExt::selection(ctx, d.id).1;
+    let (text, sel) = lsp::apply_completion(&d.text, &cp.items[k], cursor, cp.anchor, cp.enc);
+    d.text = text;
+    let mut st = egui::text_edit::TextEditState::load(ctx, d.id).unwrap_or_default();
+    st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(sel.0), CCursor::new(sel.1))));
+    st.store(ctx, d.id);
+    d.jump = Some(sel);
+}
+
+fn squiggle(p: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
+    let mut pts = vec![];
+    let mut x = x0;
+    let mut up = true;
+    while x <= x1 + 0.1 {
+        pts.push(egui::pos2(x, if up { y - 1.5 } else { y + 0.5 }));
+        x += 2.0;
+        up = !up;
+    }
+    if pts.len() >= 2 {
+        p.add(egui::Shape::line(pts, egui::Stroke::new(1.0, color)));
+    }
+}
+
+/// A small Markdown subset for hover text: code fences in the code font, rules, and
+/// plain paragraphs with the emphasis markers removed.
+fn render_markdown(ui: &mut Ui, md: &str, code_font: &FontId, code_color: Color32) {
+    let mut in_code = false;
+    let mut buf = String::new();
+    let flush = |ui: &mut Ui, buf: &mut String, code: bool| {
+        let t = buf.trim_matches('\n');
+        if !t.trim().is_empty() {
+            if code {
+                ui.label(RichText::new(t).font(code_font.clone()).color(code_color));
+            } else {
+                let clean = t.replace("**", "").replace("__", "").replace('`', "").replace("\\_", "_").replace("\\*", "*");
+                let clean: Vec<&str> = clean.lines().map(|l| l.trim_start_matches('#').trim_start()).collect();
+                ui.label(clean.join("\n"));
+            }
+        }
+        buf.clear();
+    };
+    for (n, line) in md.lines().enumerate() {
+        if n > 80 {
+            buf.push_str("…");
+            break;
+        }
+        if line.trim_start().starts_with("```") {
+            flush(ui, &mut buf, in_code);
+            in_code = !in_code;
+            continue;
+        }
+        if !in_code && matches!(line.trim(), "---" | "***" | "___") {
+            flush(ui, &mut buf, false);
+            ui.separator();
+            continue;
+        }
+        buf.push_str(line);
+        buf.push('\n');
+    }
+    flush(ui, &mut buf, in_code);
 }

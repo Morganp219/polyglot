@@ -28,6 +28,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/edit_ops.rs` — pure text operations, unit tested
 - `src/icons.rs` — vector icons drawn with the painter
 - `src/claude.rs` — Claude Code side panel: runs the user's `claude` CLI in stream-json mode, permission cards, `find_claude()`
+- `src/lsp.rs` — language server client (servers start lazily per language and project root; `cargo test --release -- --ignored` runs it against installed servers)
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 
 ## Build, test, run
