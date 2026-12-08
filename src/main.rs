@@ -14,6 +14,7 @@ mod highlight;
 mod icons;
 mod split;
 mod terminal;
+mod lsp;
 mod workspace;
 
 use std::path::PathBuf;
