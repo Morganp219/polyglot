@@ -4,6 +4,7 @@ mod app;
 mod edit_ops;
 mod highlight;
 mod icons;
+mod terminal;
 mod workspace;
 
 fn main() -> eframe::Result {

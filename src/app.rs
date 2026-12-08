@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::edit_ops::{self, Edit};
 use crate::icons::{self, Icon};
 use crate::highlight::{to_color, DocHighlight, Highlighting};
+use crate::terminal::{PanelAction, Terminal};
 use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspace};
 
 // ------------------------------------------------------------------ settings
@@ -78,6 +79,7 @@ enum Cmd {
     PickTheme, PickLanguage, ZoomIn, ZoomOut, ZoomReset, ToggleWrap, ToggleAutoSave, ToggleComment,
     Indent, Outdent, MoveLineUp, MoveLineDown, DuplicateLine, DeleteLine, TabSize, IndentWithTabs,
     RefreshExplorer, NewFolder, ShowLanguages, Shortcuts, Quit,
+    ToggleTerminal, NewTerminal, KillTerminal, ClearTerminal,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -87,10 +89,17 @@ const CMD: Modifiers = Modifiers::COMMAND;
 const CMD_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
 const ALT: Modifiers = Modifiers::ALT;
 const ALT_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::ALT };
+/// The terminal keeps Ctrl+` on every platform, like other editors.
+const CTRL: Modifiers = Modifiers::CTRL;
+const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::CTRL };
 
 /// (command, palette label, shortcut). Order matters for shortcut matching (more modifiers first).
 const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::Palette, "Show All Commands", sc(CMD_SHIFT, Key::P)),
+    (Cmd::NewTerminal, "Terminal: Create New Terminal", sc(CTRL_SHIFT, Key::Backtick)),
+    (Cmd::ToggleTerminal, "View: Toggle Terminal", sc(CTRL, Key::Backtick)),
+    (Cmd::KillTerminal, "Terminal: Kill the Active Terminal", None),
+    (Cmd::ClearTerminal, "Terminal: Clear", None),
     (Cmd::FindInFiles, "Search: Find in Files", sc(CMD_SHIFT, Key::F)),
     (Cmd::ShowExplorer, "View: Show Explorer", sc(CMD_SHIFT, Key::E)),
     (Cmd::SaveAs, "File: Save As…", sc(CMD_SHIFT, Key::S)),
@@ -235,6 +244,7 @@ pub struct App {
     allow_quit: bool,
     pending_cmds: Vec<Cmd>,
     pending_open: Vec<PathBuf>,
+    term: Terminal,
 }
 
 impl App {
@@ -263,6 +273,7 @@ impl App {
             allow_quit: false,
             pending_cmds: vec![],
             pending_open: vec![],
+            term: Terminal::default(),
         };
         let start = start.or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir()));
         // `polyglot new_file.py`: open the folder and start an unsaved file at that path, like other editors.
@@ -589,7 +600,24 @@ impl App {
                 }
             }
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::ToggleTerminal => {
+                let cwd = self.terminal_cwd();
+                self.term.toggle(cwd.as_deref(), ctx);
+            }
+            Cmd::NewTerminal => {
+                let cwd = self.terminal_cwd();
+                self.term.new_session(cwd.as_deref(), ctx);
+            }
+            Cmd::KillTerminal => self.term.kill_active(),
+            Cmd::ClearTerminal => self.term.clear_active(),
         }
+    }
+
+    /// New terminals start in the open folder, else the active file's folder, else the home folder.
+    fn terminal_cwd(&self) -> Option<PathBuf> {
+        self.ws.as_ref().map(|w| w.root.clone())
+            .or_else(|| self.active.and_then(|i| self.docs[i].path.as_ref()?.parent().map(Path::to_path_buf)))
+            .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from))
     }
 
     fn target_dir(&self) -> Option<PathBuf> {
@@ -616,11 +644,18 @@ impl App {
             return;
         }
         let palette_open = self.palette.is_some();
+        // While the terminal has the keyboard, keys belong to the shell: only the palette, the
+        // terminal's own shortcuts and (on macOS) Cmd shortcuts still reach the editor.
+        let in_term = self.term.open && self.term.focused;
         let mut fired = None;
         ctx.input_mut(|i| {
             for (cmd, _, shortcut) in COMMANDS {
                 if let Some(s) = shortcut {
                     if palette_open && !matches!(cmd, Cmd::Palette | Cmd::QuickOpen) {
+                        continue;
+                    }
+                    let term_cmd = matches!(cmd, Cmd::Palette | Cmd::QuickOpen | Cmd::ToggleTerminal | Cmd::NewTerminal);
+                    if in_term && !term_cmd && !(cfg!(target_os = "macos") && s.modifiers.mac_cmd) {
                         continue;
                     }
                     if i.consume_shortcut(s) {
@@ -1934,6 +1969,9 @@ impl eframe::App for App {
                         item(ui, "Go to Line…", Cmd::GotoLine);
                         item(ui, "Toggle Comment", Cmd::ToggleComment);
                         ui.separator();
+                        item(ui, "Terminal", Cmd::ToggleTerminal);
+                        item(ui, "New Terminal", Cmd::NewTerminal);
+                        ui.separator();
                         item(ui, "Language Mode…", Cmd::PickLanguage);
                         item(ui, "Word Wrap", Cmd::ToggleWrap);
                         item(ui, "Auto Save", Cmd::ToggleAutoSave);
@@ -1946,6 +1984,10 @@ impl eframe::App for App {
                         ui.separator();
                         item(ui, "Quit", Cmd::Quit);
                     });
+                    let kb = ui.ctx().format_shortcut(&KeyboardShortcut::new(CTRL, Key::Backtick));
+                    if icons::button(ui, Icon::Terminal, 30.0, self.term.open, &format!("Terminal ({kb})")).clicked() {
+                        if self.term.open { self.term.open = false } else { self.pending_cmds.push(Cmd::ToggleTerminal) }
+                    }
                     if icons::button(ui, Icon::Palette, 30.0, false, "Color theme").clicked() {
                         self.pending_cmds.push(Cmd::PickTheme);
                     }
@@ -1998,8 +2040,28 @@ impl eframe::App for App {
                 });
         }
 
+        // ---- Terminal: a floating card under the editor
+        if self.term.open {
+            let max_h = (ctx.content_rect().height() * 0.75).max(140.0);
+            egui::Panel::bottom("terminal").default_size(260.0).size_range(120.0..=max_h).resizable(true).show_separator_line(false)
+                .frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 6, right: 10, top: 2, bottom: 10 }))
+                .show(ui, |ui| {
+                    egui::Frame::new().fill(editor_bg).corner_radius(14.0).inner_margin(egui::Margin { left: 8, right: 8, top: 7, bottom: 6 }).show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        let cwd = self.terminal_cwd();
+                        if let PanelAction::Hide = self.term.ui(ui, accent, self.settings.font_size, cwd.as_deref()) {
+                            self.term.open = false;
+                            self.term.focused = false;
+                        }
+                    });
+                });
+        } else {
+            self.term.focused = false;
+        }
+
         // ---- Editor: a floating card with pill tabs on top and status chips at the bottom
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 6, right: 10, top: 4, bottom: 10 })).show(ui, |ui| {
+        let editor_bottom = if self.term.open { 4 } else { 10 };
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 6, right: 10, top: 4, bottom: editor_bottom })).show(ui, |ui| {
             egui::Frame::new().fill(editor_bg).corner_radius(14.0).inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 6 }).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 if !self.docs.is_empty() {
