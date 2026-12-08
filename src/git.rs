@@ -254,3 +254,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Pull or push the current branch, coping with branches that have no upstream yet:
+/// pull falls back to `origin/<branch>` (and remembers it as the upstream), push publishes with `-u`.
+pub fn sync(root: &Path, push: bool) -> Result<String, String> {
+    let branch = git(root, &["symbolic-ref", "--short", "HEAD"])
+        .map_err(|_| "You're not on a branch (detached HEAD). Check out a branch first.".to_string())?
+        .trim()
+        .to_string();
+    let has_upstream = git(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok();
+    if has_upstream {
+        return if push { git(root, &["push"]) } else { git(root, &["pull", "--ff-only"]) };
+    }
+    let remotes = git(root, &["remote"])?;
+    let remote = if remotes.lines().any(|r| r == "origin") { "origin".to_string() } else {
+        match remotes.lines().next() {
+            Some(r) => r.to_string(),
+            None => return Err("This repository has no remote yet. Add one with `git remote add origin <url>`.".into()),
+        }
+    };
+    if push {
+        return git(root, &["push", "-u", &remote, &branch]);
+    }
+    let on_remote = git(root, &["ls-remote", "--heads", &remote, &branch]).map(|s| !s.trim().is_empty())?;
+    if !on_remote {
+        return Err(format!("Branch \"{branch}\" isn't on {remote} yet, so there's nothing to pull. Push it first."));
+    }
+    let out = git(root, &["pull", "--ff-only", &remote, &branch])?;
+    // Remember the upstream so future pulls and pushes just work.
+    let _ = git(root, &["branch", &format!("--set-upstream-to={remote}/{branch}")]);
+    Ok(out)
+}
+
+pub fn sync_async(root: PathBuf, push: bool) -> Receiver<Result<String, String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(sync(&root, push));
+    });
+    rx
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    #[test]
+    fn pull_and_push_without_upstream() {
+        let base = std::env::temp_dir().join(format!("polyglot-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = base.canonicalize().unwrap();
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        git(&base, &["init", "-q", "--bare", "-b", "main", "remote.git"]).unwrap();
+        // First clone publishes main
+        git(&base, &["init", "-q", "-b", "main", "a"]).unwrap();
+        let a = base.join("a");
+        git(&a, &["remote", "add", "origin", base.join("remote.git").to_str().unwrap()]).unwrap();
+        std::fs::write(a.join("f.txt"), "1\n").unwrap();
+        git(&a, &["add", "-A"]).unwrap();
+        git(&a, &[id[0], id[1], id[2], id[3], "commit", "-qm", "one"]).unwrap();
+        sync(&a, true).expect("push without upstream should publish with -u");
+        // Second repo: same remote, branch with no upstream -> pull should still work
+        git(&base, &["init", "-q", "-b", "main", "b"]).unwrap();
+        let b = base.join("b");
+        git(&b, &["remote", "add", "origin", base.join("remote.git").to_str().unwrap()]).unwrap();
+        sync(&b, false).expect("pull without upstream should use origin/main");
+        assert_eq!(std::fs::read_to_string(b.join("f.txt")).unwrap(), "1\n");
+        assert!(git(&b, &["rev-parse", "--abbrev-ref", "@{u}"]).unwrap().contains("origin/main"));
+        // A branch that isn't on the remote gives a friendly error
+        git(&b, &["checkout", "-q", "-b", "topic"]).unwrap();
+        let e = sync(&b, false).unwrap_err();
+        assert!(e.contains("isn't on origin"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

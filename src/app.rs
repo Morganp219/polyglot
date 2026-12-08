@@ -626,14 +626,15 @@ impl App {
             }
             Cmd::GitCommit => self.git_commit(),
             Cmd::GitStageAll => self.git_op("Stage all", &["add", "-A"]),
-            Cmd::GitPull => self.git_op("Pull", &["pull", "--ff-only"]),
-            Cmd::GitPush => {
-                let has_upstream = self.git.status.as_ref().map(|s| s.upstream.is_some()).unwrap_or(true);
-                if has_upstream {
-                    self.git_op("Push", &["push"]);
-                } else {
-                    let b = self.git.status.as_ref().map(|s| s.branch.clone()).unwrap_or_else(|| "main".into());
-                    self.git_op("Push", &["push", "-u", "origin", &b]);
+            Cmd::GitPull | Cmd::GitPush => {
+                let push = cmd == Cmd::GitPush;
+                match self.git.root.clone() {
+                    None => self.notify("This folder isn't a Git repository"),
+                    Some(_) if self.git.op.is_some() => self.notify("Git is busy, try again in a moment"),
+                    Some(root) => {
+                        self.git.error = None;
+                        self.git.op = Some((if push { "Push" } else { "Pull" }.to_string(), git::sync_async(root, push)));
+                    }
                 }
             }
             Cmd::GitRefresh => self.refresh_git(),
@@ -715,6 +716,18 @@ impl App {
                 self.git.op = None;
                 match r {
                     Ok(_) => {
+                        if name == "Pull" {
+                            // Bring open, unmodified files up to date with what was pulled.
+                            for d in &mut self.docs {
+                                if d.dirty() { continue; }
+                                if let Some(t) = d.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+                                    let t = t.replace("\r\n", "\n");
+                                    if t != d.text { d.text = t.clone(); d.saved = t; }
+                                }
+                                d.head = None;
+                            }
+                            if let Some(ws) = &mut self.ws { ws.refresh(); }
+                        }
                         if name == "Commit" {
                             self.git.message.clear();
                             for d in &mut self.docs {
