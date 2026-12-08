@@ -26,6 +26,8 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/workspace.rs` — folder tree, file index, background search
 - `src/edit_ops.rs` — pure text operations, unit tested
 - `src/icons.rs` — vector icons drawn with the painter
+- `src/claude_cli.rs` — runs the user's `claude` (Claude Code) headless and parses its stream-json events
+- `src/forge.rs` + `src/forge_ui.rs` — "Build a feature": describe a feature, Claude Code writes it into Polyglot's own source on a `feature/<slug>` branch, Polyglot rebuilds, commits and restarts into the new build; undo is `git revert` + rebuild. History lives in `.git/polyglot-features.json` of the source checkout
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 
 ## Build, test, run

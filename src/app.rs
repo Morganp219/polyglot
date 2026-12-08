@@ -17,6 +17,10 @@ use crate::highlight::{to_color, DocHighlight, Highlighting};
 use crate::git::{self, Kind, LineMark};
 use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspace};
 
+#[path = "forge_ui.rs"]
+mod forge_ui;
+use forge_ui::ForgeWindow;
+
 // ------------------------------------------------------------------ settings
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -31,6 +35,8 @@ pub struct Settings {
     pub last_folder: Option<PathBuf>,
     pub recent: Vec<PathBuf>,
     pub auto_save: bool,
+    /// Polyglot's own source checkout, used by "Build a feature".
+    pub forge_source: Option<PathBuf>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -44,6 +50,7 @@ impl Default for Settings {
             last_folder: None,
             recent: vec![],
             auto_save: false,
+            forge_source: None,
         }
     }
 }
@@ -83,6 +90,7 @@ enum Cmd {
     Indent, Outdent, MoveLineUp, MoveLineDown, DuplicateLine, DeleteLine, TabSize, IndentWithTabs,
     RefreshExplorer, NewFolder, ShowLanguages, Shortcuts, Quit,
     ShowGit, GitCommit, GitPull, GitPush, GitRefresh, GitStageAll,
+    BuildFeature,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -97,6 +105,7 @@ const ALT_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::ALT };
 const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::Palette, "Show All Commands", sc(CMD_SHIFT, Key::P)),
     (Cmd::FindInFiles, "Search: Find in Files", sc(CMD_SHIFT, Key::F)),
+    (Cmd::BuildFeature, "Polyglot: Build a Feature…", sc(CMD_SHIFT, Key::B)),
     (Cmd::ShowExplorer, "View: Show Explorer", sc(CMD_SHIFT, Key::E)),
     (Cmd::ShowGit, "Git: Show Changes", sc(CMD_SHIFT, Key::G)),
     (Cmd::SaveAs, "File: Save As…", sc(CMD_SHIFT, Key::S)),
@@ -261,6 +270,7 @@ pub struct App {
     pending_cmds: Vec<Cmd>,
     pending_open: Vec<PathBuf>,
     git: GitPanel,
+    forge: ForgeWindow,
 }
 
 impl App {
@@ -290,6 +300,7 @@ impl App {
             pending_cmds: vec![],
             pending_open: vec![],
             git: GitPanel::default(),
+            forge: ForgeWindow::default(),
         };
         let folder = start.folder.clone().or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir())).or_else(|| std::env::current_dir().ok());
         if let Some(f) = &start.file {
@@ -638,6 +649,7 @@ impl App {
                 }
             }
             Cmd::GitRefresh => self.refresh_git(),
+            Cmd::BuildFeature => self.forge.show(&self.settings),
         }
     }
 
@@ -2360,12 +2372,17 @@ impl eframe::App for App {
                         item(ui, "Zoom In", Cmd::ZoomIn);
                         item(ui, "Zoom Out", Cmd::ZoomOut);
                         ui.separator();
+                        item(ui, "Build a Feature…", Cmd::BuildFeature);
                         item(ui, "All Commands…", Cmd::Palette);
                         item(ui, "Keyboard Shortcuts", Cmd::Shortcuts);
                         item(ui, "Supported Languages", Cmd::ShowLanguages);
                         ui.separator();
                         item(ui, "Quit", Cmd::Quit);
                     });
+                    let busy = self.forge.busy();
+                    if icons::button(ui, Icon::Sparkle, 30.0, self.forge.open || busy, if busy { "Building a feature…" } else { "Build a feature" }).clicked() {
+                        self.pending_cmds.push(Cmd::BuildFeature);
+                    }
                     if icons::button(ui, Icon::Palette, 30.0, false, "Color theme").clicked() {
                         self.pending_cmds.push(Cmd::PickTheme);
                     }
@@ -2454,6 +2471,7 @@ impl eframe::App for App {
         if self.palette.is_some() {
             self.palette_ui(&ctx);
         }
+        self.forge_ui(&ctx, accent);
         self.modal_ui(&ctx);
 
         // Toast
