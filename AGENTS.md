@@ -1,0 +1,45 @@
+# AGENTS.md
+
+Guidance for anyone (people or AI agents) working on Polyglot.
+
+## How work is organized
+
+- **One feature, one thread, one branch.** Every new feature or larger fix is developed in its own thread on its own branch, named `feature/<short-name>` or `fix/<short-name>`.
+- **Merge through pull requests.** Never push feature work straight to `main`. Open a pull request, keep it focused on that one feature, and merge it once it builds and the tests pass.
+- Start each branch from the latest `main`, and rebase it onto `main` before merging if `main` has moved.
+- Small documentation-only changes (like this file) may go to `main` directly.
+
+## Stack
+
+- **Rust** (edition 2021), native desktop app, no web view.
+- **egui / eframe 0.38** (glow backend) for the whole UI.
+- **syntect + two-face** for syntax highlighting with Sublime/TextMate grammars (194 languages built in, more from `~/.config/polyglot/syntaxes`).
+- **ignore + regex** for the file index and find in files; **rfd** for native file dialogs.
+- Git features shell out to the `git` command line so the user's config, SSH keys and credential helpers work unchanged.
+- Fonts: Inter (interface) and JetBrains Mono (code), bundled in `assets/fonts` under the OFL.
+
+## Layout
+
+- `src/main.rs` — command line (`polyglot .`, `polyglot file.py`) and window setup
+- `src/app.rs` — the UI: top bar, side panels, tabs, editor, palette, modals
+- `src/highlight.rs` — language detection and incremental highlighting
+- `src/workspace.rs` — folder tree, file index, background search
+- `src/edit_ops.rs` — pure text operations, unit tested
+- `src/icons.rs` — vector icons drawn with the painter
+- `examples/polyglot-demo` — a small folder with one file per language for trying things out
+
+## Build, test, run
+
+```sh
+cargo build --release
+cargo test --release
+cargo run --release -- examples/polyglot-demo
+```
+
+On Linux you need `libxkbcommon-x11-0` and OpenGL. Headless screenshots work under `Xvfb` with `LIBGL_ALWAYS_SOFTWARE=1`.
+
+## Style
+
+- Keep the look of its own: accent color follows the active file's language, floating rounded cards, pill tabs, status chips. Don't reintroduce a VS Code style menu bar or activity bar.
+- Draw icons with `icons.rs` rather than relying on emoji or icon fonts.
+- Long-running work (search, git, indexing) runs on a background thread and reports back over a channel; never block the UI thread.
