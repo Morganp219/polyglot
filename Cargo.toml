@@ -13,6 +13,8 @@ rfd = "0.18"
 ignore = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
+portable-pty = "0.9"
+vt100 = "0.18"
 similar = "2"
 
 [build-dependencies]
