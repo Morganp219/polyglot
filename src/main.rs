@@ -11,6 +11,7 @@ mod app;
 mod edit_ops;
 mod git;
 mod highlight;
+mod syntax_tree;
 mod icons;
 mod workspace;
 

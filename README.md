@@ -19,6 +19,8 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **Tabs** with unsaved-change dots, middle-click to close, drag to reorder.
 - **Find in files** in the background (respects `.gitignore`), with match case, whole word, regex, include filters, and Replace All.
 - **Quick open** (`Ctrl+P`) with fuzzy matching, **command palette** (`Ctrl+Shift+P`), **go to line** (`Ctrl+G`).
+- **Code folding** with Tree-sitter for Rust, Python, JavaScript, TypeScript/TSX, Go, C, C++, Java, C#, Swift, Kotlin, Scala, PHP, Ruby, Lua, Zig, Bash, HTML, CSS, JSON, YAML and TOML, and indentation-based folding for every other language. Click the chevron in the gutter (shown on hover), or use Fold / Unfold / Fold All / Unfold All. Closing brackets and `end` stay visible, decorators stay above the fold, and runs of line comments fold together.
+- **Expand / shrink selection** walks the syntax tree: word, contents of the brackets, the brackets, the call, the statement, the block, the function. Without a grammar it steps through word, line and indented block.
 - **Editing helpers**: auto-indent, Tab / Shift+Tab block indent, toggle comment for each language, move / duplicate / delete lines, find in file.
 - Incremental highlighting: only lines from the first edit onward are re-parsed, so large files stay smooth.
 - Consistent colors even where a grammar is sparse: identifiers a grammar leaves unscoped get the theme's call, type or constant color (`name(`, `CamelCase`, `ALL_CAPS`, the name after `fn`/`def`/`class`). Off for shells and config formats, where those guesses would be wrong.
@@ -60,6 +62,8 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 | Move line up / down | Alt+Up / Alt+Down |
 | Duplicate line | Alt+Shift+Down |
 | Delete line | Ctrl/Cmd+Shift+K |
+| Fold / unfold | Ctrl+Shift+[ / ] (macOS: Cmd+Alt+[ / ]) |
+| Expand / shrink selection | Alt+Shift+Right / Left (macOS: Ctrl+Shift+Cmd+Right / Left) |
 | Toggle sidebar | Ctrl/Cmd+B |
 | Zoom in / out | Ctrl/Cmd+= / Ctrl/Cmd+- |
 
@@ -68,11 +72,11 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 - `src/app.rs` — window layout, explorer, tabs, editor, palette, search panel, status bar
 - `src/highlight.rs` — grammar detection and incremental syntax highlighting
 - `src/workspace.rs` — folder listing, file index, background find-in-files
+- `src/syntax_tree.rs` — Tree-sitter parsers (loaded lazily), fold ranges, expand selection
 - `src/edit_ops.rs` — text operations (indent, comment, move lines), with unit tests
 - `src/icons.rs` — vector icons
 
 ## Roadmap
 
 - Language servers (LSP) for completions, go to definition and diagnostics
-- Tree-sitter for code folding and smarter selection
 - Split editors, minimap, integrated terminal, git status in the explorer
