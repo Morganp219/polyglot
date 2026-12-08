@@ -22,41 +22,83 @@ pub struct Highlighting {
     pub theme_names: Vec<String>,
 }
 
-#[derive(Clone)]
+/// One colored run inside a line. Kept tiny because there is one per token.
+#[derive(Clone, Copy)]
 struct Span {
+    len: u32,
+    style: u16,
+}
+
+/// A span before it is stored in the cache.
+struct RawSpan {
     len: usize,
+    style: Style,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Style {
     color: Color32,
     italic: bool,
     underline: bool,
 }
 
-#[derive(Clone)]
-struct LineCache {
-    hash: u64,
-    start: (ParseState, HighlightState),
-    end: (ParseState, HighlightState),
-    spans: Vec<Span>,
-}
+/// Parser state is saved only every `CHECKPOINT_EVERY` lines instead of on every line.
+/// After an edit we resume from the closest checkpoint at or before the first
+/// changed line, which costs at most a few dozen extra lines of parsing.
+const CHECKPOINT_EVERY: usize = 64;
 
 /// Per-document highlighting cache.
+///
+/// Memory matters here: an open file keeps this around for as long as its tab
+/// is open, so we store a line hash plus compact spans per line, and full
+/// parser snapshots only at checkpoints.
 #[derive(Default)]
 pub struct DocHighlight {
     key: Option<(String, String)>, // (syntax, theme)
-    lines: Vec<LineCache>,
-    job_key: u64,
-    job: Option<LayoutJob>,
+    text_hash: u64,
+    /// Per line: hash of the line text and the end index of its spans in `spans`.
+    lines: Vec<(u64, u32)>,
+    spans: Vec<Span>,
+    styles: Vec<Style>,
+    checkpoints: Vec<(ParseState, HighlightState)>,
 }
 
 impl DocHighlight {
-    /// Changes whenever the laid-out text, syntax, theme or font changes.
+    fn style_id(&mut self, s: Style) -> u16 {
+        match self.styles.iter().position(|x| *x == s) {
+            Some(i) => i as u16,
+            None => {
+                self.styles.push(s);
+                (self.styles.len() - 1).min(u16::MAX as usize) as u16
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.lines = Vec::new();
+        self.spans = Vec::new();
+        self.styles = Vec::new();
+        self.checkpoints = Vec::new();
+        self.text_hash = 0;
+    }
+}
+
+impl DocHighlight {
+    /// Hash of the last highlighted text (0 when the file is too big to highlight).
     pub fn version(&self) -> u64 {
-        self.job_key
+        self.text_hash
     }
 
     /// Colored runs of one line as (byte length, color), from the last layout.
     /// Empty when the line has not been highlighted (e.g. very large files).
     pub fn line_spans(&self, line: usize) -> impl Iterator<Item = (usize, Color32)> + '_ {
-        self.lines.get(line).into_iter().flat_map(|l| l.spans.iter().map(|s| (s.len, s.color)))
+        let start = if line == 0 { 0 } else { self.lines.get(line - 1).map_or(usize::MAX, |l| l.1 as usize) };
+        let end = self.lines.get(line).map_or(0, |l| l.1 as usize);
+        self.spans
+            .get(start..end.max(start))
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| (s.len as usize, self.styles.get(s.style as usize).map_or(Color32::TRANSPARENT, |st| st.color)))
     }
 }
 
@@ -123,14 +165,14 @@ impl Fallback {
     }
 
     /// Split an unscoped piece of `line` (at `start..end`) into colored words.
-    fn split(&self, line: &str, start: usize, end: usize, out: &mut Vec<Span>) {
+    fn split(&self, line: &str, start: usize, end: usize, out: &mut Vec<RawSpan>) {
         let bytes = line.as_bytes();
         let is_word = |b: u8| b == b'_' || b.is_ascii_alphanumeric();
         let mut i = start;
         let mut run = start; // start of the pending plain run
-        let flush = |out: &mut Vec<Span>, from: usize, to: usize, (color, italic): (Color32, bool)| {
+        let flush = |out: &mut Vec<RawSpan>, from: usize, to: usize, (color, italic): (Color32, bool)| {
             if to > from {
-                out.push(Span { len: to - from, color, italic, underline: false });
+                out.push(RawSpan { len: to - from, style: Style { color, italic, underline: false } });
             }
         };
         while i < end {
@@ -311,98 +353,170 @@ impl Highlighting {
     ) -> LayoutJob {
         let theme = self.theme(theme_name);
         let fg = theme.settings.foreground.map(to_color).unwrap_or(Color32::LIGHT_GRAY);
-        let job_key = hash_of(&(text, syntax_name, theme_name, font.size.to_bits(), wrap_width.to_bits()));
-        if cache.job_key == job_key {
-            if let Some(job) = &cache.job {
-                return job.clone();
-            }
-        }
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap_width;
 
         if text.len() > MAX_HIGHLIGHT_BYTES {
+            cache.clear();
+            cache.key = None;
             job.append(text, 0.0, TextFormat::simple(font, fg));
-        } else {
-            let key = (syntax_name.to_string(), theme_name.to_string());
-            if cache.key.as_ref() != Some(&key) {
-                cache.lines.clear();
-                cache.key = Some(key);
-            }
-            let syntax = self
-                .syntaxes
-                .find_syntax_by_name(syntax_name)
-                .unwrap_or_else(|| self.syntaxes.find_syntax_plain_text());
-            let hl = SynHighlighter::new(theme);
-            let fallback = Fallback::new(theme, syntax);
-            let mut state = (
-                ParseState::new(syntax),
-                HighlightState::new(&hl, ScopeStack::new()),
-            );
-            let mut new_lines = Vec::with_capacity(cache.lines.len().max(16));
-            let mut old = std::mem::take(&mut cache.lines).into_iter();
-            let mut reuse = true;
-            for line in text.split_inclusive('\n') {
-                let h = hash_of(line);
-                let cached = if reuse { old.next() } else { None };
-                let lc = match cached {
-                    Some(c) if c.hash == h && c.start == state => c,
-                    _ => {
-                        reuse = false;
-                        let start = state.clone();
-                        let ops = state.0.parse_line(line, &self.syntaxes).unwrap_or_default();
-                        // Where the scope stack is bare, so the fallback may color words.
-                        let mut bare_from = Vec::new(); // (byte offset, bare from here on)
-                        if fallback.is_some() {
-                            let mut path = state.1.path.clone();
-                            bare_from.push((0, is_bare(path.as_slice())));
-                            for (i, op) in &ops {
-                                let _ = path.apply(op);
-                                bare_from.push((*i, is_bare(path.as_slice())));
-                            }
-                        }
-                        let bare_at = |pos: usize| {
-                            bare_from.iter().rev().find(|(i, _)| *i <= pos).is_some_and(|(_, b)| *b)
-                        };
-                        let mut spans = Vec::new();
-                        for (style, _, range) in RangedHighlightIterator::new(&mut state.1, &ops, line, &hl) {
-                            let color = to_color(style.foreground);
-                            match &fallback {
-                                Some(fb) if color == fb.fg && style.font_style.is_empty() && bare_at(range.start) => {
-                                    fb.split(line, range.start, range.end, &mut spans)
-                                }
-                                _ => spans.push(Span {
-                                    len: range.len(),
-                                    color,
-                                    italic: style.font_style.contains(FontStyle::ITALIC),
-                                    underline: style.font_style.contains(FontStyle::UNDERLINE),
-                                }),
-                            }
-                        }
-                        LineCache { hash: h, start, end: state.clone(), spans }
-                    }
-                };
-                state = lc.end.clone();
-                let mut pos = 0;
-                for s in &lc.spans {
-                    let piece = &line[pos..pos + s.len];
-                    pos += s.len;
-                    let mut fmt = TextFormat::simple(font.clone(), s.color);
-                    fmt.italics = s.italic;
-                    if s.underline {
-                        fmt.underline = egui::Stroke::new(1.0, s.color);
-                    }
-                    job.append(piece, 0.0, fmt);
-                }
-                if pos < line.len() {
-                    job.append(&line[pos..], 0.0, TextFormat::simple(font.clone(), fg));
-                }
-                new_lines.push(lc);
-            }
-            cache.lines = new_lines;
+            return job;
         }
-        cache.job_key = job_key;
-        cache.job = Some(job.clone());
+
+        let key = (syntax_name.to_string(), theme_name.to_string());
+        if cache.key.as_ref() != Some(&key) {
+            cache.clear();
+            cache.key = Some(key);
+        }
+        let text_hash = hash_of(text);
+        if cache.text_hash != text_hash || cache.lines.is_empty() != text.is_empty() {
+            self.update_cache(cache, syntax_name, theme, text);
+            cache.text_hash = text_hash;
+        }
+
+        // Build the layout job, merging neighbouring runs that look the same
+        // (including across line breaks) so egui has fewer sections to handle.
+        job.text.reserve(text.len());
+        let fmt_for = |s: Style| {
+            let mut f = TextFormat::simple(font.clone(), s.color);
+            f.italics = s.italic;
+            if s.underline {
+                f.underline = egui::Stroke::new(1.0, s.color);
+            }
+            f
+        };
+        let plain = Style { color: fg, italic: false, underline: false };
+        let mut run: Option<(Style, usize)> = None; // (style, start byte)
+        let mut pos = 0usize;
+        let push = |job: &mut LayoutJob, style: Style, start: usize, end: usize| {
+            if end > start {
+                job.append(&text[start..end], 0.0, fmt_for(style));
+            }
+        };
+        let mut span_start = 0usize;
+        for (line, &(_, span_end)) in text.split_inclusive('\n').zip(cache.lines.iter()) {
+            let line_end = pos + line.len();
+            for sp in &cache.spans[span_start..span_end as usize] {
+                let style = cache.styles[sp.style as usize];
+                match run {
+                    Some((s, _)) if s == style => {}
+                    Some((s, st)) => {
+                        push(&mut job, s, st, pos);
+                        run = Some((style, pos));
+                    }
+                    None => run = Some((style, pos)),
+                }
+                pos += sp.len as usize;
+            }
+            if pos < line_end {
+                // Unstyled tail of a line.
+                match run {
+                    Some((s, _)) if s == plain => {}
+                    Some((s, st)) => {
+                        push(&mut job, s, st, pos);
+                        run = Some((plain, pos));
+                    }
+                    None => run = Some((plain, pos)),
+                }
+                pos = line_end;
+            }
+            span_start = span_end as usize;
+        }
+        if let Some((s, st)) = run {
+            push(&mut job, s, st, pos);
+        }
+        if pos < text.len() {
+            push(&mut job, plain, pos, text.len());
+        }
         job
+    }
+
+    /// Re-highlight the lines of `text` that changed since the cache was filled.
+    fn update_cache(&self, cache: &mut DocHighlight, syntax_name: &str, theme: &Theme, text: &str) {
+        let hashes: Vec<u64> = text.split_inclusive('\n').map(hash_of).collect();
+        // First line that differs from what we highlighted last time.
+        let first_changed = cache
+            .lines
+            .iter()
+            .zip(&hashes)
+            .position(|((old, _), new)| old != new)
+            .unwrap_or(cache.lines.len().min(hashes.len()));
+        if first_changed == hashes.len() && hashes.len() == cache.lines.len() {
+            return;
+        }
+
+        let syntax = self
+            .syntaxes
+            .find_syntax_by_name(syntax_name)
+            .unwrap_or_else(|| self.syntaxes.find_syntax_plain_text());
+        let hl = SynHighlighter::new(theme);
+        let fallback = Fallback::new(theme, syntax);
+        let mut raw: Vec<RawSpan> = Vec::new();
+        let mut bare_from: Vec<(usize, bool)> = Vec::new(); // (byte offset, bare from here on)
+
+        // Resume from the closest saved parser state at or before the change.
+        let cp = (first_changed / CHECKPOINT_EVERY).min(cache.checkpoints.len().saturating_sub(1));
+        let mut state = if cache.checkpoints.is_empty() {
+            (ParseState::new(syntax), HighlightState::new(&hl, ScopeStack::new()))
+        } else {
+            cache.checkpoints[cp].clone()
+        };
+        let restart = if cache.checkpoints.is_empty() { 0 } else { cp * CHECKPOINT_EVERY };
+        cache.checkpoints.truncate(cp);
+        cache.lines.truncate(restart);
+        let keep_spans = cache.lines.last().map_or(0, |l| l.1 as usize);
+        cache.spans.truncate(keep_spans);
+
+        for (i, line) in text.split_inclusive('\n').enumerate().skip(restart) {
+            if i % CHECKPOINT_EVERY == 0 {
+                cache.checkpoints.push(state.clone());
+            }
+            let ops = state.0.parse_line(line, &self.syntaxes).unwrap_or_default();
+            // Where the scope stack is bare, so the fallback may color words.
+            bare_from.clear();
+            if fallback.is_some() {
+                let mut path = state.1.path.clone();
+                bare_from.push((0, is_bare(path.as_slice())));
+                for (i, op) in &ops {
+                    let _ = path.apply(op);
+                    bare_from.push((*i, is_bare(path.as_slice())));
+                }
+            }
+            let bare_at = |pos: usize| bare_from.iter().rev().find(|(i, _)| *i <= pos).is_some_and(|(_, b)| *b);
+            raw.clear();
+            for (style, _, range) in RangedHighlightIterator::new(&mut state.1, &ops, line, &hl) {
+                let color = to_color(style.foreground);
+                match &fallback {
+                    Some(fb) if color == fb.fg && style.font_style.is_empty() && bare_at(range.start) => {
+                        fb.split(line, range.start, range.end, &mut raw)
+                    }
+                    _ => raw.push(RawSpan {
+                        len: range.len(),
+                        style: Style {
+                            color,
+                            italic: style.font_style.contains(FontStyle::ITALIC),
+                            underline: style.font_style.contains(FontStyle::UNDERLINE),
+                        },
+                    }),
+                }
+            }
+            // Store compactly, merging neighbours that look the same.
+            let mut last: Option<Style> = None;
+            for r in &raw {
+                if last == Some(r.style) {
+                    if let Some(prev) = cache.spans.last_mut() {
+                        prev.len += r.len as u32;
+                        continue;
+                    }
+                }
+                let id = cache.style_id(r.style);
+                cache.spans.push(Span { len: r.len as u32, style: id });
+                last = Some(r.style);
+            }
+            cache.lines.push((hashes[i], cache.spans.len() as u32));
+        }
+        cache.lines.shrink_to(cache.lines.len() + cache.lines.len() / 8 + 16);
+        cache.spans.shrink_to(cache.spans.len() + cache.spans.len() / 8 + 64);
     }
 }
 
@@ -491,5 +605,30 @@ mod tests {
         let full = h.layout(&mut DocHighlight::default(), "Rust", "Nord", b, font, f32::INFINITY);
         assert_eq!(inc.sections.len(), full.sections.len());
         assert_eq!(inc.text, full.text);
+    }
+
+    fn same(a: &LayoutJob, b: &LayoutJob) -> bool {
+        a.text == b.text
+            && a.sections.len() == b.sections.len()
+            && a.sections.iter().zip(&b.sections).all(|(x, y)| x.byte_range == y.byte_range && x.format.color == y.format.color)
+    }
+
+    #[test]
+    fn edits_far_from_checkpoints_match_full_highlight() {
+        let h = Highlighting::new();
+        let font = FontId::monospace(14.0);
+        let base: String = (0..500).map(|i| format!("fn f{i}() -> u32 {{ let s = \"x{i}\"; {i} }}\n")).collect();
+        let mut c = DocHighlight::default();
+        h.layout(&mut c, "Rust", "Nord", &base, font.clone(), f32::INFINITY);
+        // Open a block comment in the middle: everything after it changes color.
+        let mut lines: Vec<&str> = base.lines().collect();
+        lines.insert(300, "/*");
+        let edited = lines.join("\n") + "\n";
+        for text in [&edited, &base, &(base.clone() + "let tail = 1;\n"), &base[..base.len() / 3].to_string(), &String::new()] {
+            let inc = h.layout(&mut c, "Rust", "Nord", text, font.clone(), f32::INFINITY);
+            let full = h.layout(&mut DocHighlight::default(), "Rust", "Nord", text, font.clone(), f32::INFINITY);
+            assert_eq!(&inc.text, text);
+            assert!(same(&inc, &full), "mismatch for text of {} bytes", text.len());
+        }
     }
 }

@@ -115,7 +115,7 @@ impl Cache {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (version, text.len(), query, case).hash(&mut h);
+            (version, text.len(), self.galley_key.0, query, case).hash(&mut h);
             h.finish()
         };
         if key == self.hits_key {
@@ -261,7 +261,9 @@ pub fn interact(ui: &Ui, rect: Rect, id: Id, cache: &Cache, offset: f32, view_h:
 /// [`Cache::set_galley`] has recorded its layout.
 #[allow(clippy::too_many_arguments)]
 pub fn paint(ui: &Ui, rect: Rect, id: Id, cache: &mut Cache, text: &str, hl: &DocHighlight, offset: f32, view_h: f32, max_offset: f32, o: &Overlay) {
-    cache.update_lines(text, hl.version() ^ text.len() as u64);
+    // The galley changes on every edit, which also covers big files that aren't highlighted.
+    let key = hl.version() ^ (text.len() as u64).rotate_left(32) ^ cache.galley_key.0 as u64;
+    cache.update_lines(text, key);
     let Some(g) = cache.geometry(offset, view_h, max_offset) else { return };
     let painter = ui.painter_at(rect);
     let p = g.place(rect.height());
