@@ -307,7 +307,7 @@ impl App {
             }
         };
         let mut cmd = std::process::Command::new(exe);
-        if let Some(p) = self.active.and_then(|i| self.docs[i].path.clone()).or_else(|| self.ws.as_ref().map(|w| w.root.clone())) {
+        if let Some(p) = self.active().and_then(|i| self.docs[i].path.clone()).or_else(|| self.ws.as_ref().map(|w| w.root.clone())) {
             cmd.arg(p);
         }
         cmd.env("POLYGLOT_CHILD", "1").env("POLYGLOT_RESTARTED", "1");

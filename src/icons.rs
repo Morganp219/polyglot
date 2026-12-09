@@ -22,6 +22,8 @@ pub enum Icon {
     Clear,
     Branch,
     Claude,
+    SplitRight,
+    SplitDown,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
@@ -113,6 +115,15 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
         }
         Icon::ChevronDown => {
             p.add(poly(&[at(6.0, 9.0), at(12.0, 15.0), at(18.0, 9.0)]));
+        }
+        Icon::SplitRight | Icon::SplitDown => {
+            let frame = Rect::from_min_max(at(3.5, 4.5), at(20.5, 19.5));
+            p.rect_stroke(frame, 2.5 * u, s, egui::StrokeKind::Middle);
+            if matches!(icon, Icon::SplitRight) {
+                p.line_segment([at(12.0, 4.5), at(12.0, 19.5)], s);
+            } else {
+                p.line_segment([at(3.5, 12.0), at(20.5, 12.0)], s);
+            }
         }
         Icon::Terminal => {
             p.rect_stroke(Rect::from_min_max(at(2.5, 4.0), at(21.5, 20.0)), 3.0 * u, s, egui::StrokeKind::Middle);

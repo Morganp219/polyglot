@@ -15,6 +15,7 @@ mod forge;
 mod git;
 mod highlight;
 mod icons;
+mod split;
 mod terminal;
 mod lsp;
 mod workspace;
