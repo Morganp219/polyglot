@@ -9,6 +9,7 @@
 
 mod app;
 mod claude_cli;
+mod claude;
 mod edit_ops;
 mod forge;
 mod git;

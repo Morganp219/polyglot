@@ -15,12 +15,13 @@ pub enum Icon {
     ChevronDown,
     Folder,
     Menu,
+    Sparkle,
     Terminal,
     Plus,
     Close,
     Clear,
     Branch,
-    Sparkle,
+    Claude,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
@@ -97,6 +98,18 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
             };
             p.add(poly(&star(10.0, 13.0, 8.0)));
             p.add(poly(&star(18.5, 5.5, 3.5)));
+        }
+        Icon::Claude => {
+            // Eight tapered rays of alternating length.
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0 + 0.2;
+                let d = vec2(a.cos(), a.sin());
+                let n = vec2(-d.y, d.x);
+                let len = if i % 2 == 0 { 10.5 } else { 7.5 } * u;
+                let w = 1.5 * u;
+                p.add(Shape::convex_polygon(vec![c + n * w + d * 1.5 * u, c + d * len, c - n * w + d * 1.5 * u], color, Stroke::NONE));
+            }
+            p.circle_filled(c, 2.2 * u, color);
         }
         Icon::ChevronDown => {
             p.add(poly(&[at(6.0, 9.0), at(12.0, 15.0), at(18.0, 9.0)]));
