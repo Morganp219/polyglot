@@ -19,6 +19,10 @@ use crate::git::{self, Kind, LineMark};
 use crate::lsp::{self, Lsp};
 use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspace};
 
+#[path = "forge_ui.rs"]
+mod forge_ui;
+use forge_ui::ForgeWindow;
+
 // ------------------------------------------------------------------ settings
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -33,6 +37,8 @@ pub struct Settings {
     pub last_folder: Option<PathBuf>,
     pub recent: Vec<PathBuf>,
     pub auto_save: bool,
+    /// Polyglot's own source checkout, used by "Build a feature".
+    pub forge_source: Option<PathBuf>,
     /// Language servers for completions, go to definition, hover and diagnostics.
     pub lsp: bool,
 }
@@ -48,6 +54,7 @@ impl Default for Settings {
             last_folder: None,
             recent: vec![],
             auto_save: false,
+            forge_source: None,
             lsp: true,
         }
     }
@@ -114,6 +121,7 @@ enum Cmd {
     RefreshExplorer, NewFolder, ShowLanguages, Shortcuts, Quit,
     ToggleTerminal, NewTerminal, KillTerminal, ClearTerminal,
     ShowGit, GitCommit, GitPull, GitPush, GitRefresh, GitStageAll,
+    BuildFeature,
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
 }
 
@@ -137,6 +145,7 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::KillTerminal, "Terminal: Kill the Active Terminal", None),
     (Cmd::ClearTerminal, "Terminal: Clear", None),
     (Cmd::FindInFiles, "Search: Find in Files", sc(CMD_SHIFT, Key::F)),
+    (Cmd::BuildFeature, "Polyglot: Build a Feature…", sc(CMD_SHIFT, Key::B)),
     (Cmd::ShowExplorer, "View: Show Explorer", sc(CMD_SHIFT, Key::E)),
     (Cmd::ShowGit, "Git: Show Changes", sc(CMD_SHIFT, Key::G)),
     (Cmd::SaveAs, "File: Save As…", sc(CMD_SHIFT, Key::S)),
@@ -312,6 +321,7 @@ pub struct App {
     pending_open: Vec<PathBuf>,
     term: Terminal,
     git: GitPanel,
+    forge: ForgeWindow,
     lsp: Lsp,
     completion: Option<Completion>,
     hover: HoverState,
@@ -420,6 +430,7 @@ impl App {
             pending_open: vec![],
             term: Terminal::default(),
             git: GitPanel::default(),
+            forge: ForgeWindow::default(),
             lsp: Lsp::new(cc.egui_ctx.clone()),
             completion: None,
             hover: HoverState::default(),
@@ -836,6 +847,7 @@ impl App {
                 }
             }
             Cmd::GitRefresh => self.refresh_git(),
+            Cmd::BuildFeature => self.forge.show(&self.settings),
         }
     }
 
@@ -2990,12 +3002,17 @@ impl eframe::App for App {
                         item(ui, "Zoom In", Cmd::ZoomIn);
                         item(ui, "Zoom Out", Cmd::ZoomOut);
                         ui.separator();
+                        item(ui, "Build a Feature…", Cmd::BuildFeature);
                         item(ui, "All Commands…", Cmd::Palette);
                         item(ui, "Keyboard Shortcuts", Cmd::Shortcuts);
                         item(ui, "Supported Languages", Cmd::ShowLanguages);
                         ui.separator();
                         item(ui, "Quit", Cmd::Quit);
                     });
+                    let busy = self.forge.busy();
+                    if icons::button(ui, Icon::Sparkle, 30.0, self.forge.open || busy, if busy { "Building a feature…" } else { "Build a feature" }).clicked() {
+                        self.pending_cmds.push(Cmd::BuildFeature);
+                    }
                     let kb = ui.ctx().format_shortcut(&KeyboardShortcut::new(CTRL, Key::Backtick));
                     if icons::button(ui, Icon::Terminal, 30.0, self.term.open, &format!("Terminal ({kb})")).clicked() {
                         if self.term.open { self.term.open = false } else { self.pending_cmds.push(Cmd::ToggleTerminal) }
@@ -3108,6 +3125,7 @@ impl eframe::App for App {
         if self.palette.is_some() {
             self.palette_ui(&ctx);
         }
+        self.forge_ui(&ctx, accent);
         self.modal_ui(&ctx);
 
         // Toast

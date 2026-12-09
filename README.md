@@ -22,6 +22,7 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **Quick open** (`Ctrl+P`) with fuzzy matching, **command palette** (`Ctrl+Shift+P`), **go to line** (`Ctrl+G`).
 - **Editing helpers**: auto-indent, Tab / Shift+Tab block indent, toggle comment for each language, move / duplicate / delete lines, find in file.
 - Incremental highlighting: only lines from the first edit onward are re-parsed, so large files stay smooth.
+- **Build a feature** (`Ctrl/Cmd+Shift+B` or the sparkle button): describe a feature in plain words and Polyglot builds it into itself. It runs your installed [Claude Code](https://claude.com/claude-code) on Polyglot's own source, rebuilds, commits the change on its own `feature/…` branch, and restarts into the new version with your files reopened. Every feature can be undone from the same window. Needs Claude Code (signed in), Rust, and a Git checkout of Polyglot.
 - Consistent colors even where a grammar is sparse: identifiers a grammar leaves unscoped get the theme's call, type or constant color (`name(`, `CamelCase`, `ALL_CAPS`, the name after `fn`/`def`/`class`). Off for shells and config formats, where those guesses would be wrong.
 - Polyglot's own grammars live in `assets/syntaxes` and replace bat's version of the same language (Swift so far). `build.rs` bakes them into the binary.
 - Auto save, word wrap, zoom, CRLF preserved on save, settings remembered between runs.
@@ -63,6 +64,7 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 | Delete line | Ctrl/Cmd+Shift+K |
 | Toggle sidebar | Ctrl/Cmd+B |
 | Zoom in / out | Ctrl/Cmd+= / Ctrl/Cmd+- |
+| Build a feature | Ctrl/Cmd+Shift+B |
 | Suggestions | Ctrl+Space |
 | Go to definition | F12 or Ctrl/Cmd+click |
 | Next problem | F8 |
@@ -74,6 +76,7 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 - `src/workspace.rs` — folder listing, file index, background find-in-files
 - `src/edit_ops.rs` — text operations (indent, comment, move lines), with unit tests
 - `src/icons.rs` — vector icons
+- `src/claude_cli.rs`, `src/forge.rs`, `src/forge_ui.rs` — the Build a feature window and its pipeline
 - `src/lsp.rs` — language server client: server discovery, lazy start/stop, JSON-RPC over stdio, position conversion, snippets
 
 ## Roadmap

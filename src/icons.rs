@@ -20,6 +20,7 @@ pub enum Icon {
     Close,
     Clear,
     Branch,
+    Sparkle,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
@@ -87,6 +88,15 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
             for y in [7.0, 12.0, 17.0] {
                 p.circle_filled(at(12.0, y), 1.6 * u, color);
             }
+        }
+        Icon::Sparkle => {
+            // A four-pointed star with a small one beside it.
+            let star = |cx: f32, cy: f32, r: f32| {
+                let k = r * 0.28;
+                vec![at(cx, cy - r), at(cx + k, cy - k), at(cx + r, cy), at(cx + k, cy + k), at(cx, cy + r), at(cx - k, cy + k), at(cx - r, cy), at(cx - k, cy - k), at(cx, cy - r)]
+            };
+            p.add(poly(&star(10.0, 13.0, 8.0)));
+            p.add(poly(&star(18.5, 5.5, 3.5)));
         }
         Icon::ChevronDown => {
             p.add(poly(&[at(6.0, 9.0), at(12.0, 15.0), at(18.0, 9.0)]));

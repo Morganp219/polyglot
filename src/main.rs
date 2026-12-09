@@ -8,7 +8,9 @@
 //!   polyglot -w …           stay attached to the terminal until the window closes
 
 mod app;
+mod claude_cli;
 mod edit_ops;
+mod forge;
 mod git;
 mod highlight;
 mod icons;
@@ -87,6 +89,10 @@ fn main() -> eframe::Result {
         if cmd.spawn().is_ok() {
             return Ok(());
         }
+    }
+    // Restarted by "Build a feature": give the old window a moment to close and save its settings.
+    if std::env::var_os("POLYGLOT_RESTARTED").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(800));
     }
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
