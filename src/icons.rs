@@ -15,12 +15,15 @@ pub enum Icon {
     ChevronDown,
     Folder,
     Menu,
+    Sparkle,
     Terminal,
     Plus,
     Close,
     Clear,
     Branch,
-    Sparkle,
+    Claude,
+    SplitRight,
+    SplitDown,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
@@ -98,8 +101,29 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
             p.add(poly(&star(10.0, 13.0, 8.0)));
             p.add(poly(&star(18.5, 5.5, 3.5)));
         }
+        Icon::Claude => {
+            // Eight tapered rays of alternating length.
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0 + 0.2;
+                let d = vec2(a.cos(), a.sin());
+                let n = vec2(-d.y, d.x);
+                let len = if i % 2 == 0 { 10.5 } else { 7.5 } * u;
+                let w = 1.5 * u;
+                p.add(Shape::convex_polygon(vec![c + n * w + d * 1.5 * u, c + d * len, c - n * w + d * 1.5 * u], color, Stroke::NONE));
+            }
+            p.circle_filled(c, 2.2 * u, color);
+        }
         Icon::ChevronDown => {
             p.add(poly(&[at(6.0, 9.0), at(12.0, 15.0), at(18.0, 9.0)]));
+        }
+        Icon::SplitRight | Icon::SplitDown => {
+            let frame = Rect::from_min_max(at(3.5, 4.5), at(20.5, 19.5));
+            p.rect_stroke(frame, 2.5 * u, s, egui::StrokeKind::Middle);
+            if matches!(icon, Icon::SplitRight) {
+                p.line_segment([at(12.0, 4.5), at(12.0, 19.5)], s);
+            } else {
+                p.line_segment([at(3.5, 12.0), at(20.5, 12.0)], s);
+            }
         }
         Icon::Terminal => {
             p.rect_stroke(Rect::from_min_max(at(2.5, 4.0), at(21.5, 20.0)), 3.0 * u, s, egui::StrokeKind::Middle);

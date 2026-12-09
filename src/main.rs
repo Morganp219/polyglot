@@ -9,11 +9,15 @@
 
 mod app;
 mod claude_cli;
+mod claude;
 mod edit_ops;
 mod forge;
 mod git;
 mod highlight;
+mod syntax_tree;
 mod icons;
+mod split;
+mod minimap;
 mod terminal;
 mod lsp;
 mod workspace;

@@ -83,6 +83,25 @@ impl DocHighlight {
     }
 }
 
+impl DocHighlight {
+    /// Hash of the last highlighted text (0 when the file is too big to highlight).
+    pub fn version(&self) -> u64 {
+        self.text_hash
+    }
+
+    /// Colored runs of one line as (byte length, color), from the last layout.
+    /// Empty when the line has not been highlighted (e.g. very large files).
+    pub fn line_spans(&self, line: usize) -> impl Iterator<Item = (usize, Color32)> + '_ {
+        let start = if line == 0 { 0 } else { self.lines.get(line - 1).map_or(usize::MAX, |l| l.1 as usize) };
+        let end = self.lines.get(line).map_or(0, |l| l.1 as usize);
+        self.spans
+            .get(start..end.max(start))
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| (s.len as usize, self.styles.get(s.style as usize).map_or(Color32::TRANSPARENT, |st| st.color)))
+    }
+}
+
 /// `~/.config/polyglot/syntaxes` (or `%APPDATA%\\polyglot\\syntaxes` on Windows).
 pub fn user_syntax_dir() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")

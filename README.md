@@ -18,8 +18,12 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **Git built in**: branch in the top bar, changed files colored in the file tree, added/changed/deleted line markers in the editor, and a Git panel to stage, unstage, discard, commit, pull and push (`Ctrl+Shift+G`). It runs your own `git`, so SSH keys and credentials just work.
 - **Language servers (LSP)**: completions as you type (or `Ctrl+Space`), go to definition (`F12` or `Ctrl/Cmd`+click), hover info, and error / warning squiggles with a problems chip in the status bar (`F8` jumps to the next one). Polyglot finds servers you already have installed (rust-analyzer, pyright / basedpyright, typescript-language-server, gopls, clangd, sourcekit-lsp, jdtls, lua-language-server, zls and about 40 more) and starts each one only when you open a file of its language, stopping it again when the last such file closes. "Language Servers: Show Installed" lists what was found and what to install. Pick a different server or turn one off in `~/.config/polyglot/lsp.json`, e.g. `{ "python": { "command": "pylsp" }, "markdown": false }`.
 - **Tabs** with unsaved-change dots, middle-click to close, drag to reorder.
+- **Split editors**: open panes side by side or stacked (`Ctrl+\`, the split buttons, or a tab's menu), show the same file in two panes with separate cursors and scroll, and drag tabs between panes. Drop a tab on the edge of a pane to split it there; drag the gap between panes to resize.
 - **Find in files** in the background (respects `.gitignore`), with match case, whole word, regex, include filters, and Replace All.
+- **Minimap** beside the editor: a tiny colored rendering of the whole file with the visible region boxed in the language color, git change marks, and find hits. Click or drag to scroll, wheel over it to scroll too. Toggle it with *View: Toggle Minimap*.
 - **Quick open** (`Ctrl+P`) with fuzzy matching, **command palette** (`Ctrl+Shift+P`), **go to line** (`Ctrl+G`).
+- **Code folding** with Tree-sitter for Rust, Python, JavaScript, TypeScript/TSX, Go, C, C++, Java, C#, Swift, Kotlin, Scala, PHP, Ruby, Lua, Zig, Bash, HTML, CSS, JSON, YAML and TOML, and indentation-based folding for every other language. Click the chevron in the gutter (shown on hover), or use Fold / Unfold / Fold All / Unfold All. Closing brackets and `end` stay visible, decorators stay above the fold, and runs of line comments fold together.
+- **Expand / shrink selection** walks the syntax tree: word, contents of the brackets, the brackets, the call, the statement, the block, the function. Without a grammar it steps through word, line and indented block.
 - **Editing helpers**: auto-indent, Tab / Shift+Tab block indent, toggle comment for each language, move / duplicate / delete lines, find in file.
 - Incremental highlighting: only lines from the first edit onward are re-parsed, so large files stay smooth.
 - **Build a feature** (`Ctrl/Cmd+Shift+B` or the sparkle button): describe a feature in plain words and Polyglot builds it into itself. It runs your installed [Claude Code](https://claude.com/claude-code) on Polyglot's own source, rebuilds, commits the change on its own `feature/…` branch, and restarts into the new version with your files reopened. Every feature can be undone from the same window. Needs Claude Code (signed in), Rust, and a Git checkout of Polyglot.
@@ -62,9 +66,14 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 | Move line up / down | Alt+Up / Alt+Down |
 | Duplicate line | Alt+Shift+Down |
 | Delete line | Ctrl/Cmd+Shift+K |
+| Fold / unfold | Ctrl+Shift+[ / ] (macOS: Cmd+Alt+[ / ]) |
+| Expand / shrink selection | Alt+Shift+Right / Left (macOS: Ctrl+Shift+Cmd+Right / Left) |
 | Toggle sidebar | Ctrl/Cmd+B |
 | Zoom in / out | Ctrl/Cmd+= / Ctrl/Cmd+- |
 | Build a feature | Ctrl/Cmd+Shift+B |
+| Split editor right | Ctrl/Cmd+\\ |
+| Focus pane 1 / 2 / 3 | Ctrl/Cmd+1 / 2 / 3 |
+| Move tab to next / previous pane | Ctrl/Cmd+Alt+Right / Left |
 | Suggestions | Ctrl+Space |
 | Go to definition | F12 or Ctrl/Cmd+click |
 | Next problem | F8 |
@@ -74,13 +83,15 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 - `src/app.rs` — window layout, explorer, tabs, editor, palette, search panel, status bar
 - `src/highlight.rs` — grammar detection and incremental syntax highlighting
 - `src/workspace.rs` — folder listing, file index, background find-in-files
+- `src/syntax_tree.rs` — Tree-sitter parsers (loaded lazily), fold ranges, expand selection
 - `src/edit_ops.rs` — text operations (indent, comment, move lines), with unit tests
+- `src/minimap.rs` — the minimap beside the editor, with unit tests
 - `src/icons.rs` — vector icons
 - `src/claude_cli.rs`, `src/forge.rs`, `src/forge_ui.rs` — the Build a feature window and its pipeline
+- `src/split.rs` — split editor layout (groups, panes, moving tabs), with unit tests
 - `src/lsp.rs` — language server client: server discovery, lazy start/stop, JSON-RPC over stdio, position conversion, snippets
 
 ## Roadmap
 
 - More LSP: rename, find references, signature help, code actions, formatting
-- Tree-sitter for code folding and smarter selection
 - Split editors, minimap, integrated terminal, git status in the explorer

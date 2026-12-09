@@ -14,6 +14,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - **Rust** (edition 2021), native desktop app, no web view.
 - **egui / eframe 0.38** (glow backend) for the whole UI.
 - **syntect + two-face** for syntax highlighting with Sublime/TextMate grammars (194 languages built in, more from `~/.config/polyglot/syntaxes`).
+- **tree-sitter** (grammar crates per language) for code folding and expand/shrink selection.
 - **ignore + regex** for the file index and find in files; **rfd** for native file dialogs.
 - Git features shell out to the `git` command line so the user's config, SSH keys and credential helpers work unchanged.
 - Fonts: Inter (interface) and JetBrains Mono (code), bundled in `assets/fonts` under the OFL.
@@ -24,11 +25,15 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/app.rs` — the UI: top bar, side panels, tabs, editor, palette, modals
 - `src/highlight.rs` — language detection, incremental highlighting, and the fallback coloring for sparse grammars
 - `assets/syntaxes/` — bundled grammars that override bat's (baked in by `build.rs`)
+- `src/syntax_tree.rs` — Tree-sitter structure (folding ranges on a background thread, expand/shrink selection); highlighting stays on syntect. Parsers are created on first use and trees are not kept, to keep memory low
 - `src/workspace.rs` — folder tree, file index, background search
 - `src/edit_ops.rs` — pure text operations, unit tested
 - `src/icons.rs` — vector icons drawn with the painter
 - `src/claude_cli.rs` — runs the user's `claude` (Claude Code) headless and parses its stream-json events
 - `src/forge.rs` + `src/forge_ui.rs` — "Build a feature": describe a feature, Claude Code writes it into Polyglot's own source on a `feature/<slug>` branch, Polyglot rebuilds, commits and restarts into the new build; undo is `git revert` + rebuild. History lives in `.git/polyglot-features.json` of the source checkout
+- `src/claude.rs` — Claude Code side panel: runs the user's `claude` CLI in stream-json mode, permission cards, `find_claude()`
+- `src/split.rs` — editor groups (split panes): a tree of rows/columns; tabs point at `App::docs` indices, each group has its own view id per document
+- `src/minimap.rs` — minimap beside the editor (draws only visible lines; line tops come from the editor's own layout)
 - `src/lsp.rs` — language server client (servers start lazily per language and project root; `cargo test --release -- --ignored` runs it against installed servers)
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 
