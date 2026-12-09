@@ -14,6 +14,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - **Rust** (edition 2021), native desktop app, no web view.
 - **egui / eframe 0.38** (glow backend) for the whole UI.
 - **syntect + two-face** for syntax highlighting with Sublime/TextMate grammars (194 languages built in, more from `~/.config/polyglot/syntaxes`).
+- **tree-sitter** (grammar crates per language) for code folding and expand/shrink selection.
 - **ignore + regex** for the file index and find in files; **rfd** for native file dialogs.
 - Git features shell out to the `git` command line so the user's config, SSH keys and credential helpers work unchanged.
 - Fonts: Inter (interface) and JetBrains Mono (code), bundled in `assets/fonts` under the OFL.
@@ -24,6 +25,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/app.rs` — the UI: top bar, side panels, tabs, editor, palette, modals
 - `src/highlight.rs` — language detection, incremental highlighting, and the fallback coloring for sparse grammars
 - `assets/syntaxes/` — bundled grammars that override bat's (baked in by `build.rs`)
+- `src/syntax_tree.rs` — Tree-sitter structure (folding ranges on a background thread, expand/shrink selection); highlighting stays on syntect. Parsers are created on first use and trees are not kept, to keep memory low
 - `src/workspace.rs` — folder tree, file index, background search
 - `src/edit_ops.rs` — pure text operations, unit tested
 - `src/icons.rs` — vector icons drawn with the painter
