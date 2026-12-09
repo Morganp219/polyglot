@@ -20,6 +20,7 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **Tabs** with unsaved-change dots, middle-click to close, drag to reorder.
 - **Split editors**: open panes side by side or stacked (`Ctrl+\`, the split buttons, or a tab's menu), show the same file in two panes with separate cursors and scroll, and drag tabs between panes. Drop a tab on the edge of a pane to split it there; drag the gap between panes to resize.
 - **Find in files** in the background (respects `.gitignore`), with match case, whole word, regex, include filters, and Replace All.
+- **Minimap** beside the editor: a tiny colored rendering of the whole file with the visible region boxed in the language color, git change marks, and find hits. Click or drag to scroll, wheel over it to scroll too. Toggle it with *View: Toggle Minimap*.
 - **Quick open** (`Ctrl+P`) with fuzzy matching, **command palette** (`Ctrl+Shift+P`), **go to line** (`Ctrl+G`).
 - **Editing helpers**: auto-indent, Tab / Shift+Tab block indent, toggle comment for each language, move / duplicate / delete lines, find in file.
 - Incremental highlighting: only lines from the first edit onward are re-parsed, so large files stay smooth.
@@ -79,6 +80,7 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 - `src/highlight.rs` — grammar detection and incremental syntax highlighting
 - `src/workspace.rs` — folder listing, file index, background find-in-files
 - `src/edit_ops.rs` — text operations (indent, comment, move lines), with unit tests
+- `src/minimap.rs` — the minimap beside the editor, with unit tests
 - `src/icons.rs` — vector icons
 - `src/claude_cli.rs`, `src/forge.rs`, `src/forge_ui.rs` — the Build a feature window and its pipeline
 - `src/split.rs` — split editor layout (groups, panes, moving tabs), with unit tests

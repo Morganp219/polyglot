@@ -16,6 +16,7 @@ mod git;
 mod highlight;
 mod icons;
 mod split;
+mod minimap;
 mod terminal;
 mod lsp;
 mod workspace;

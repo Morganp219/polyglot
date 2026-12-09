@@ -44,6 +44,7 @@ pub struct Settings {
     pub show_claude: bool,
     pub claude_mode: claude::Mode,
     pub claude_path: Option<String>,
+    pub minimap: bool,
     /// Language servers for completions, go to definition, hover and diagnostics.
     pub lsp: bool,
 }
@@ -63,6 +64,7 @@ impl Default for Settings {
             show_claude: false,
             claude_mode: claude::Mode::Ask,
             claude_path: None,
+            minimap: true,
             lsp: true,
         }
     }
@@ -88,6 +90,8 @@ pub struct Doc {
     /// Committed version of the file (for change markers), loaded lazily.
     head: Option<Option<String>>,
     marks: (u64, Vec<Option<LineMark>>),
+    /// Minimap cache per editor group showing this file (panes can differ in width).
+    minimap: HashMap<GroupId, crate::minimap::Cache>,
 }
 impl Doc {
     fn dirty(&self) -> bool {
@@ -122,7 +126,7 @@ fn undo_limit_for(len: usize) -> usize {
 enum Cmd {
     NewFile, OpenFolder, OpenFile, Save, SaveAs, SaveAll, CloseTab, CloseAll, Revert,
     QuickOpen, Palette, GotoLine, Find, FindInFiles, ToggleSidebar, ShowExplorer, NextTab, PrevTab,
-    PickTheme, PickLanguage, ZoomIn, ZoomOut, ZoomReset, ToggleWrap, ToggleAutoSave, ToggleComment,
+    PickTheme, PickLanguage, ZoomIn, ZoomOut, ZoomReset, ToggleWrap, ToggleMinimap, ToggleAutoSave, ToggleComment,
     Indent, Outdent, MoveLineUp, MoveLineDown, DuplicateLine, DeleteLine, TabSize, IndentWithTabs,
     RefreshExplorer, NewFolder, ShowLanguages, Shortcuts, Quit,
     ToggleClaude, ClaudeNewChat, ClaudeAddSelection, ClaudeSetPath,
@@ -179,6 +183,7 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::FocusGroup1, "View: Focus First Editor Group", sc(CMD, Key::Num1)),
     (Cmd::FocusGroup2, "View: Focus Second Editor Group", sc(CMD, Key::Num2)),
     (Cmd::FocusGroup3, "View: Focus Third Editor Group", sc(CMD, Key::Num3)),
+    (Cmd::ToggleMinimap, "View: Toggle Minimap", None),
     (Cmd::NewFile, "File: New Untitled File", sc(CMD, Key::N)),
     (Cmd::OpenFolder, "File: Open Folder…", sc(CMD, Key::O)),
     (Cmd::OpenFile, "File: Open File…", None),
@@ -570,6 +575,7 @@ impl App {
             last_edit: 0.0,
             head: None,
             marks: (0, vec![]),
+            minimap: Default::default(),
         };
         self.next_id += 1;
         self.docs.push(doc);
@@ -597,6 +603,7 @@ impl App {
             last_edit: 0.0,
             head: None,
             marks: (0, vec![]),
+            minimap: Default::default(),
         });
         self.next_id += 1;
         self.set_active(Some(self.docs.len() - 1));
@@ -885,6 +892,7 @@ impl App {
             Cmd::ZoomOut => self.settings.font_size = (self.settings.font_size - 1.0).max(8.0),
             Cmd::ZoomReset => self.settings.font_size = 14.0,
             Cmd::ToggleWrap => self.settings.word_wrap = !self.settings.word_wrap,
+            Cmd::ToggleMinimap => self.settings.minimap = !self.settings.minimap,
             Cmd::ToggleAutoSave => {
                 self.settings.auto_save = !self.settings.auto_save;
                 self.notify(if self.settings.auto_save { "Auto Save on" } else { "Auto Save off" });
@@ -2411,6 +2419,15 @@ impl App {
         let unit = self.indent_unit();
         let settings = self.settings.clone();
         let git_root = self.git.root.clone();
+        let hit_color = if ui.visuals().dark_mode { Color32::from_rgb(246, 190, 72) } else { Color32::from_rgb(214, 128, 0) };
+        // Search hits for the minimap: the find bar's query, else Find in Files results for this file
+        let find_q = self.find.as_ref().filter(|f| !f.query.is_empty()).map(|f| (f.query.clone(), f.case));
+        let panel_hits: Option<Vec<(usize, usize, usize)>> = match (&find_q, &self.docs[i].path) {
+            (None, Some(path)) if self.side == SideView::Search && settings.show_sidebar => self.search.results.iter().find(|r| &r.path == path).map(|r| {
+                r.hits.iter().map(|h| (h.line.saturating_sub(1), h.col_char, h.text.get(h.match_start..h.match_end).map(|m| m.chars().count()).unwrap_or(1))).collect()
+            }),
+            _ => None,
+        };
         let ws_root = self.ws.as_ref().map(|w| w.root.clone());
         let hl = &self.hl;
         let d = &mut self.docs[i];
@@ -2524,7 +2541,23 @@ impl App {
         if let Some(y) = ui.ctx().data_mut(|m| m.remove_temp::<f32>(view.with("init-offset"))) {
             scroll = scroll.vertical_scroll_offset(y);
         }
-        let out = scroll.show(ui, |ui| {
+
+        // Minimap strip on the right. It reacts to input before the editor is shown,
+        // using last frame's scroll geometry, so a drag moves the view in the same frame.
+        let full = ui.available_rect_before_wrap();
+        let show_minimap = settings.minimap && full.width() > 480.0;
+        let mm_rect = egui::Rect::from_min_max(egui::pos2(full.right() - crate::minimap::WIDTH, full.top()), full.right_bottom() - Vec2::new(8.0, 0.0));
+        let editor_rect = if show_minimap { full.with_max_x(mm_rect.left()) } else { full };
+        let geom_id = view.with("mm_geom");
+        let mm = d.minimap.entry(gid).or_default();
+        if show_minimap {
+            let (view_h, max_offset) = ui.ctx().data(|m| m.get_temp::<(f32, f32)>(geom_id)).unwrap_or((full.height(), 0.0));
+            let offset = ui.ctx().data(|m| m.get_temp::<f32>(view.with("offset"))).unwrap_or(0.0);
+            if let Some(y) = crate::minimap::interact(ui, mm_rect, view.with("minimap"), mm, offset, view_h, max_offset) {
+                scroll = scroll.vertical_scroll_offset(y);
+            }
+        }
+        let out = ui.scope_builder(egui::UiBuilder::new().max_rect(editor_rect), |ui| scroll.show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 // Gutter with line numbers
@@ -2598,8 +2631,23 @@ impl App {
                     .show(ui)
             })
             .inner
-        });
+        })).inner;
         ui.ctx().data_mut(|m| m.insert_temp(view.with("offset"), out.state.clamped_offset().y));
+        if show_minimap {
+            let offset = out.state.clamped_offset().y;
+            let view_h = out.inner_rect.height();
+            let max_offset = (out.content_size.y - view_h).max(0.0);
+            ui.ctx().data_mut(|m| m.insert_temp(geom_id, (view_h, max_offset)));
+            let mm = d.minimap.entry(gid).or_default();
+            mm.set_galley(&out.inner.galley, out.inner.galley_pos.y - out.inner_rect.top() + offset);
+            match (&find_q, panel_hits) {
+                (Some((q, case)), _) => mm.update_hits(&d.text, d.hl.version(), q, *case),
+                (None, Some(h)) => mm.set_hits(h.into_iter()),
+                (None, None) => mm.set_hits(std::iter::empty()),
+            }
+            let overlay = crate::minimap::Overlay { marks: &marks, cursor_line, accent, fg, hit: hit_color, tab_size: settings.tab_size };
+            crate::minimap::paint(ui, mm_rect, view.with("minimap"), mm, &d.text, &d.hl, offset, view_h, max_offset, &overlay);
+        }
         let viewport = out.inner_rect;
         let te = out.inner;
         if te.response.changed() {
@@ -3301,7 +3349,7 @@ impl App {
     }
 }
 
-fn kind_color(k: Kind) -> Color32 {
+pub(crate) fn kind_color(k: Kind) -> Color32 {
     match k {
         Kind::Added | Kind::Untracked => Color32::from_rgb(115, 201, 145),
         Kind::Modified | Kind::Renamed => Color32::from_rgb(226, 192, 112),
@@ -3509,6 +3557,7 @@ impl eframe::App for App {
                         ui.separator();
                         item(ui, "Language Mode…", Cmd::PickLanguage);
                         item(ui, "Word Wrap", Cmd::ToggleWrap);
+                        item(ui, "Minimap", Cmd::ToggleMinimap);
                         item(ui, "Auto Save", Cmd::ToggleAutoSave);
                         item(ui, "Zoom In", Cmd::ZoomIn);
                         item(ui, "Zoom Out", Cmd::ZoomOut);
