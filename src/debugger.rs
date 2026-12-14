@@ -723,7 +723,14 @@ fn compile_file(src: &Path, say: &dyn Fn(String)) -> Result<PathBuf, String> {
     let ext = src.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let dirs = search_dirs();
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "program".into());
-    let out_dir = std::env::temp_dir().join("polyglot-debug");
+    // One folder per source file, so two main.c files don't overwrite each other's program.
+    let tag = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        src.hash(&mut h);
+        h.finish() & 0xffff_ffff
+    };
+    let out_dir = std::env::temp_dir().join("polyglot-debug").join(format!("{tag:08x}"));
     let _ = std::fs::create_dir_all(&out_dir);
     let out = out_dir.join(if cfg!(windows) { format!("{stem}.exe") } else { stem });
     let pick = |names: &[&str]| names.iter().find_map(|n| which(n, &dirs));

@@ -13,14 +13,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::claude::{self, ClaudePanel};
 use crate::edit_ops::{self, Edit};
+use crate::multi_cursor::{self, Cursors, Sel};
 use crate::icons::{self, Icon};
 use crate::split::{self, Edge, GroupId};
+use crate::extensions::{self as ext, Registry};
 use crate::highlight::{to_color, DocHighlight, Highlighting};
 use crate::syntax_tree::{self, FoldRange, FoldWorker, Lang};
+use crate::outline::{self, Symbol};
 use crate::terminal::{PanelAction, Terminal};
 use crate::git::{self, Kind, LineMark};
 use crate::lsp::{self, Lsp};
 use crate::debugger::{self, Debugger};
+use crate::remote::{self, fs as rfs};
+use crate::remote_ui;
 use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspace};
 
 #[path = "forge_ui.rs"]
@@ -29,6 +34,9 @@ mod forge_ui;
 mod debug_ui;
 use debug_ui::DebugUi;
 use forge_ui::ForgeWindow;
+#[path = "outline_ui.rs"]
+mod outline_ui;
+use outline_ui::OutlinePanel;
 
 // ------------------------------------------------------------------ settings
 
@@ -47,6 +55,8 @@ pub struct Settings {
     /// Polyglot's own source checkout, used by "Build a feature".
     pub forge_source: Option<PathBuf>,
     pub show_claude: bool,
+    /// The iOS / Android simulators panel.
+    pub show_devices: bool,
     pub claude_mode: claude::Mode,
     pub claude_path: Option<String>,
     pub minimap: bool,
@@ -56,6 +66,14 @@ pub struct Settings {
     pub breakpoints: Vec<(PathBuf, Vec<debugger::Breakpoint>)>,
     /// Debug configuration picked in the Debug view (a launch.json name, or "Debug current file").
     pub debug_config: Option<String>,
+    /// Remote folders opened recently, as `ssh://host/path`.
+    pub recent_remotes: Vec<String>,
+    /// Format the file with its language server when saving (File: Save).
+    pub format_on_save: bool,
+    /// Ids of installed extensions the user turned off.
+    pub disabled_extensions: Vec<String>,
+    /// The file > class > function bar above the editor.
+    pub breadcrumbs: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -71,12 +89,17 @@ impl Default for Settings {
             auto_save: false,
             forge_source: None,
             show_claude: false,
+            show_devices: false,
             claude_mode: claude::Mode::Ask,
             claude_path: None,
             minimap: true,
             lsp: true,
             breakpoints: vec![],
             debug_config: None,
+            recent_remotes: vec![],
+            format_on_save: true,
+            disabled_extensions: vec![],
+            breadcrumbs: true,
         }
     }
 }
@@ -107,6 +130,17 @@ pub struct Doc {
     /// Expand/shrink selection history: selections to go back to, and the last expanded one.
     sel_stack: Vec<(usize, usize)>,
     sel_last: Option<(usize, usize)>,
+    outline: DocOutline,
+}
+
+/// Symbols of a document for breadcrumbs, the outline and Go to Symbol.
+#[derive(Default)]
+struct DocOutline {
+    symbols: Vec<Symbol>,
+    /// Line count the symbols were last shifted for.
+    lines: usize,
+    /// Text hash of the last language server request (files without a grammar).
+    lsp_key: u64,
 }
 
 /// Code folding state of a document.
@@ -197,11 +231,16 @@ enum Cmd {
     Fold, Unfold, ToggleFold, FoldAll, UnfoldAll, ExpandSelection, ShrinkSelection,
     ToggleTerminal, NewTerminal, KillTerminal, ClearTerminal,
     ShowGit, GitCommit, GitPull, GitPush, GitRefresh, GitStageAll,
-    BuildFeature,
+    BuildFeature, ConnectSsh,
+    ToggleDevices, DevicesStop,
     SplitRight, SplitDown, JoinGroups, FocusNextGroup, FocusGroup1, FocusGroup2, FocusGroup3, MoveToNextGroup, MoveToPrevGroup,
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
     DebugStart, DebugStop, DebugRestart, DebugPause, DebugStepOver, DebugStepInto, DebugStepOut,
     ToggleBreakpoint, ShowDebug, ToggleDebugConsole, DebugSelect, DebugAdapters, DebugOpenLaunch, RemoveAllBreakpoints,
+    AddNextOccurrence, SelectAllOccurrences, AddCursorAbove, AddCursorBelow, CursorsAtLineEnds, UndoCursor,
+    FormatDocument, ToggleFormatOnSave, RenameSymbol,
+    ShowExtensions, ReloadExtensions, InstallExtensionFolder, InstallExtensionGit, NewExtension, OpenExtensionsFolder,
+    GotoSymbol, ShowOutline, ToggleBreadcrumbs,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -236,7 +275,11 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::ToggleDebugConsole, "View: Toggle Debug Console", sc(CMD_SHIFT, Key::Y)),
     (Cmd::MoveToNextGroup, "View: Move Editor into Next Group", sc(CMD_ALT, Key::ArrowRight)),
     (Cmd::MoveToPrevGroup, "View: Move Editor into Previous Group", sc(CMD_ALT, Key::ArrowLeft)),
+    (Cmd::AddCursorAbove, "Selection: Add Cursor Above", sc(CMD_ALT, Key::ArrowUp)),
+    (Cmd::AddCursorBelow, "Selection: Add Cursor Below", sc(CMD_ALT, Key::ArrowDown)),
     (Cmd::Palette, "Show All Commands", sc(CMD_SHIFT, Key::P)),
+    (Cmd::GotoSymbol, "Go to Symbol in Editor…", sc(CMD_SHIFT, Key::O)),
+    (Cmd::SelectAllOccurrences, "Selection: Select All Occurrences", sc(CMD_SHIFT, Key::L)),
     (Cmd::ClaudeAddSelection, "Claude Code: Add Selection to Prompt", sc(Modifiers { alt: true, ..Modifiers::COMMAND }, Key::K)),
     (Cmd::ToggleClaude, "Claude Code: Toggle Panel", sc(CMD, Key::Escape)),
     (Cmd::ClaudeNewChat, "Claude Code: New Conversation", None),
@@ -250,18 +293,24 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::KillTerminal, "Terminal: Kill the Active Terminal", None),
     (Cmd::ClearTerminal, "Terminal: Clear", None),
     (Cmd::FindInFiles, "Search: Find in Files", sc(CMD_SHIFT, Key::F)),
+    (Cmd::ShowExtensions, "Extensions: Show Extensions", sc(CMD_SHIFT, Key::X)),
     (Cmd::BuildFeature, "Polyglot: Build a Feature…", sc(CMD_SHIFT, Key::B)),
+    (Cmd::ToggleDevices, "Devices: Toggle iOS / Android Simulators", sc(CMD_SHIFT, Key::D)),
+    (Cmd::DevicesStop, "Devices: Stop the Running App", None),
     (Cmd::ShowExplorer, "View: Show Explorer", sc(CMD_SHIFT, Key::E)),
     (Cmd::ShowGit, "Git: Show Changes", sc(CMD_SHIFT, Key::G)),
     (Cmd::SaveAs, "File: Save As…", sc(CMD_SHIFT, Key::S)),
     (Cmd::DeleteLine, "Edit: Delete Line", sc(CMD_SHIFT, Key::K)),
     (Cmd::PrevTab, "View: Previous Editor", sc(CMD_SHIFT, Key::Tab)),
     (Cmd::DuplicateLine, "Edit: Duplicate Line Down", sc(ALT_SHIFT, Key::ArrowDown)),
+    (Cmd::CursorsAtLineEnds, "Selection: Add Cursors to Line Ends", sc(ALT_SHIFT, Key::I)),
     (Cmd::MoveLineUp, "Edit: Move Line Up", sc(ALT, Key::ArrowUp)),
     (Cmd::MoveLineDown, "Edit: Move Line Down", sc(ALT, Key::ArrowDown)),
     (Cmd::ToggleWrap, "View: Toggle Word Wrap", sc(ALT, Key::Z)),
     (Cmd::TriggerSuggest, "Trigger Suggest", sc(CTRL, Key::Space)),
     (Cmd::QuickOpen, "Go to File…", sc(CMD, Key::P)),
+    (Cmd::AddNextOccurrence, "Selection: Add Next Occurrence", sc(CMD, Key::D)),
+    (Cmd::UndoCursor, "Selection: Undo Last Cursor", sc(CMD, Key::U)),
     (Cmd::SplitRight, "View: Split Editor Right", sc(CMD, Key::Backslash)),
     (Cmd::SplitDown, "View: Split Editor Down", None),
     (Cmd::JoinGroups, "View: Join All Editor Groups", None),
@@ -270,9 +319,12 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::FocusGroup2, "View: Focus Second Editor Group", sc(CMD, Key::Num2)),
     (Cmd::FocusGroup3, "View: Focus Third Editor Group", sc(CMD, Key::Num3)),
     (Cmd::ToggleMinimap, "View: Toggle Minimap", None),
+    (Cmd::ToggleBreadcrumbs, "View: Toggle Breadcrumbs", None),
+    (Cmd::ShowOutline, "View: Show Outline", None),
     (Cmd::NewFile, "File: New Untitled File", sc(CMD, Key::N)),
     (Cmd::OpenFolder, "File: Open Folder…", sc(CMD, Key::O)),
     (Cmd::OpenFile, "File: Open File…", None),
+    (Cmd::ConnectSsh, "Remote: Connect to SSH Host…", None),
     (Cmd::Save, "File: Save", sc(CMD, Key::S)),
     (Cmd::SaveAll, "File: Save All", None),
     (Cmd::CloseTab, "View: Close Editor", sc(CMD, Key::W)),
@@ -308,6 +360,9 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::Quit, "File: Quit", sc(CMD, Key::Q)),
     (Cmd::GotoDefinition, "Go to Definition", sc(NONE, Key::F12)),
     (Cmd::NextProblem, "Go to Next Problem", sc(NONE, Key::F8)),
+    (Cmd::RenameSymbol, "Rename Symbol", sc(NONE, Key::F2)),
+    (Cmd::FormatDocument, "Format Document", sc(ALT_SHIFT, Key::F)),
+    (Cmd::ToggleFormatOnSave, "Format on Save: Turn On / Off", None),
     (Cmd::LspServers, "Language Servers: Show Installed", None),
     (Cmd::LspRestart, "Language Servers: Restart", None),
     (Cmd::ToggleLsp, "Language Servers: Turn On / Off", None),
@@ -320,6 +375,11 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::DebugOpenLaunch, "Debug: Open launch.json", None),
     (Cmd::DebugAdapters, "Debug: Show Installed Debuggers", None),
     (Cmd::RemoveAllBreakpoints, "Debug: Remove All Breakpoints", None),
+    (Cmd::ReloadExtensions, "Extensions: Reload", None),
+    (Cmd::InstallExtensionFolder, "Extensions: Install from Folder…", None),
+    (Cmd::InstallExtensionGit, "Extensions: Install from Git URL…", None),
+    (Cmd::NewExtension, "Extensions: Create New Extension…", None),
+    (Cmd::OpenExtensionsFolder, "Extensions: Open Extensions Folder", None),
 ];
 
 // ------------------------------------------------------------------ overlays
@@ -336,17 +396,22 @@ enum PalMode {
     Servers,
     DebugConfigs,
     Debuggers,
+    Symbols,
 }
 
 #[derive(Clone)]
 enum PalAction {
     Open(PathBuf),
     Run(Cmd),
+    /// An extension's command, by index into `Registry::commands`.
+    RunExt(usize),
     Theme(String),
     Language(String),
     Line(usize, usize),
     TabSize(usize),
     Debug(String),
+    /// 0-based line and char column of a symbol's name.
+    Symbol(usize, usize),
     None,
 }
 
@@ -375,6 +440,8 @@ enum Modal {
     UnsavedClose(usize),
     UnsavedQuit,
     Message(String),
+    /// Uninstall an extension: its folder and name.
+    ConfirmUninstall(PathBuf, String),
 }
 enum InputKind {
     NewFile(PathBuf),
@@ -382,6 +449,8 @@ enum InputKind {
     Rename(PathBuf),
     BreakpointCondition(PathBuf, usize),
     Logpoint(PathBuf, usize),
+    ExtensionGit,
+    NewExtension,
 }
 
 #[derive(Default)]
@@ -397,6 +466,18 @@ enum SideView {
     Search,
     Git,
     Debug,
+    Outline,
+    Extensions,
+}
+
+/// An extension command running in the background whose output goes back into a file.
+struct ExtJob {
+    rx: std::sync::mpsc::Receiver<ext::JobResult>,
+    doc: usize,
+    path: Option<PathBuf>,
+    /// Text hash when the command started: if the file changed since, the output isn't applied.
+    hash: u64,
+    sel: (usize, usize),
 }
 
 #[derive(Default)]
@@ -473,6 +554,7 @@ pub struct App {
     pending_cmds: Vec<Cmd>,
     pending_open: Vec<PathBuf>,
     claude: ClaudePanel,
+    devices: crate::devices::Devices,
     term: Terminal,
     git: GitPanel,
     forge: ForgeWindow,
@@ -482,6 +564,45 @@ pub struct App {
     hover: HoverState,
     debug: Debugger,
     dbg: DebugUi,
+    /// "Connect to SSH Host…" dialog, also shown while a remote folder connects.
+    connect: Option<remote_ui::ConnectDialog>,
+    /// A format request in flight (Format Document, or format on save).
+    formatting: Option<PendingFormat>,
+    /// The rename box (F2).
+    rename: Option<RenameBox>,
+    ext: Registry,
+    ext_jobs: Vec<ExtJob>,
+    ext_install: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Extension panel: which card is open, and the filter text.
+    ext_open: Option<String>,
+    ext_filter: String,
+    outline: OutlinePanel,
+}
+
+/// Formatting waits for the language server; saving waits for formatting, but not forever.
+struct PendingFormat {
+    path: PathBuf,
+    /// Hash of the text the edits are for. If the text changed meanwhile they are dropped.
+    hash: u64,
+    since: f64,
+    then_save: bool,
+}
+/// How long a save waits for the formatter before saving the file as it is.
+const FORMAT_TIMEOUT: f64 = 2.0;
+
+/// The inline box for Rename Symbol, under the symbol.
+struct RenameBox {
+    /// Editor view it belongs to, see `App::view_id`.
+    view: Id,
+    path: PathBuf,
+    /// Cursor position the rename is for (char index).
+    at: usize,
+    /// Symbol range (chars), placed when the server answered prepareRename.
+    start: usize,
+    original: String,
+    name: String,
+    waiting: bool,
+    focus: bool,
 }
 
 /// The suggestion list under the cursor.
@@ -501,6 +622,8 @@ struct Completion {
     prefix: Option<String>,
     enc: lsp::Enc,
     scroll: bool,
+    /// Extension snippets for this file, added after the language server's suggestions.
+    snippets: Vec<lsp::CompletionItem>,
 }
 
 #[derive(Default)]
@@ -566,8 +689,14 @@ impl App {
         let mut claude = ClaudePanel::default();
         claude.mode = settings.claude_mode;
         claude.claude_path = settings.claude_path.clone();
+        let extensions = Registry::load(&settings.disabled_extensions);
         let mut app = Self {
-            hl: Highlighting::new(),
+            hl: Highlighting::with_extensions(&extensions.grammar_files, &extensions.theme_files),
+            ext: extensions,
+            ext_jobs: vec![],
+            ext_install: None,
+            ext_open: None,
+            ext_filter: String::new(),
             settings,
             ws: None,
             docs: vec![],
@@ -590,17 +719,28 @@ impl App {
             pending_cmds: vec![],
             pending_open: vec![],
             claude,
+            devices: crate::devices::Devices::default(),
             term: Terminal::default(),
             git: GitPanel::default(),
+            outline: OutlinePanel::default(),
             forge: ForgeWindow::default(),
             folding: FoldWorker::default(),
             lsp: Lsp::new(cc.egui_ctx.clone()),
             completion: None,
             hover: HoverState::default(),
+            connect: None,
+            formatting: None,
+            rename: None,
             debug: Debugger::new(Some(cc.egui_ctx.clone())),
             dbg: DebugUi::default(),
         };
         app.debug.breakpoints = app.settings.breakpoints.iter().filter(|(p, l)| p.is_file() && !l.is_empty()).cloned().collect();
+        // `polyglot ssh://host/path`: connect in the background, the dialog shows progress.
+        if let Some(uri) = start.folder.as_ref().filter(|f| remote::is_remote(f)) {
+            app.connect = Some(remote_ui::ConnectDialog::connecting(&uri.to_string_lossy(), &cc.egui_ctx));
+            app.refresh_git();
+            return app;
+        }
         let folder = start.folder.clone().or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir())).or_else(|| std::env::current_dir().ok());
         if let Some(f) = &start.file {
             // Open the file first so the folder's README doesn't take the focus.
@@ -630,17 +770,26 @@ impl App {
     // -------------------------------------------------------------- files & docs
 
     fn open_folder(&mut self, dir: PathBuf) {
-        let dir = dir.canonicalize().unwrap_or(dir);
+        let is_remote = remote::is_remote(&dir);
+        let dir = if is_remote { dir } else { dir.canonicalize().unwrap_or(dir) };
         let mut ws = Workspace::open(dir.clone());
         ws.expanded.insert(dir.clone());
         self.ws = Some(ws);
-        self.settings.last_folder = Some(dir.clone());
+        if is_remote {
+            // Remote folders aren't reopened at startup (that would need the network); they're one click away instead.
+            let uri = dir.to_string_lossy().into_owned();
+            self.settings.recent_remotes.retain(|r| *r != uri);
+            self.settings.recent_remotes.insert(0, uri);
+            self.settings.recent_remotes.truncate(8);
+        } else {
+            self.settings.last_folder = Some(dir.clone());
+        }
         self.search.results.clear();
         self.git.checked_for = None;
         self.git.rx = None;
         self.refresh_git();
         // Open the README like most editors do on a fresh folder.
-        if self.docs.is_empty() {
+        if self.docs.is_empty() && !is_remote {
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 if let Some(readme) = rd.filter_map(Result::ok).map(|e| e.path()).find(|p| {
                     p.file_name().map(|n| n.to_string_lossy().to_lowercase().starts_with("readme")).unwrap_or(false)
@@ -660,7 +809,7 @@ impl App {
             self.selected = Some(path.to_path_buf());
             return Some(i);
         }
-        let bytes = match std::fs::read(path) {
+        let bytes = match rfs::read(path) {
             Ok(b) => b,
             Err(e) => {
                 self.notify(format!("Cannot open {}: {e}", path.display()));
@@ -693,6 +842,7 @@ impl App {
             folds: Folds::default(),
             sel_stack: vec![],
             sel_last: None,
+            outline: DocOutline::default(),
         };
         self.next_id += 1;
         self.docs.push(doc);
@@ -724,9 +874,19 @@ impl App {
             folds: Folds::default(),
             sel_stack: vec![],
             sel_last: None,
+            outline: DocOutline::default(),
         });
         self.next_id += 1;
         self.set_active(Some(self.docs.len() - 1));
+    }
+
+    fn device_actions(&mut self, actions: Vec<crate::devices::Action>) {
+        for a in actions {
+            match a {
+                crate::devices::Action::Hide => self.settings.show_devices = false,
+                crate::devices::Action::Toast(t) => self.notify(t),
+            }
+        }
     }
 
     fn save(&mut self, i: usize, save_as: bool) -> bool {
@@ -749,12 +909,13 @@ impl App {
         let d = &mut self.docs[i];
         let path = d.path.clone().unwrap();
         let out = if d.line_ending_crlf { d.text.replace('\n', "\r\n") } else { d.text.clone() };
-        match std::fs::write(&path, out) {
+        match rfs::write(&path, out) {
             Ok(()) => {
                 d.saved = Saved::of(&d.text);
                 self.git.last = 0.0;
                 self.lsp.saved(&path);
                 self.debug.sync_file(&path);
+                self.devices.saved(&path);
                 if need_path {
                     if let Some(ws) = &mut self.ws {
                         ws.refresh();
@@ -866,6 +1027,8 @@ impl App {
         if let Some(e) = f(&d.text, sel) {
             d.text = e.text;
             d.jump = Some(e.sel);
+            // Line commands act on the primary cursor; the others would point at stale text.
+            clear_cursors(ctx, view);
         }
     }
 
@@ -880,6 +1043,10 @@ impl App {
                     self.open_folder(dir);
                 }
             }
+            Cmd::ConnectSsh => {
+                let host = self.ws.as_ref().and_then(|w| remote::host_of(&w.root)).unwrap_or_default();
+                self.connect = Some(remote_ui::ConnectDialog::new(&host, ""));
+            }
             Cmd::OpenFile => {
                 if let Some(files) = rfd::FileDialog::new().pick_files() {
                     for f in files {
@@ -889,7 +1056,9 @@ impl App {
             }
             Cmd::Save => {
                 if let Some(i) = self.active() {
-                    if self.save(i, false) {
+                    // Format first when the file's language server can; the save follows its answer.
+                    let fmt = self.settings.lsp && self.settings.format_on_save && self.start_format(i, true, ctx);
+                    if !fmt && self.save(i, false) {
                         self.notify("Saved");
                     }
                 }
@@ -925,7 +1094,7 @@ impl App {
             Cmd::Revert => {
                 if let Some(i) = self.active() {
                     let d = &mut self.docs[i];
-                    let on_disk = d.path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| {
+                    let on_disk = d.path.as_ref().and_then(|p| rfs::read(p).ok()).map(|b| {
                         let raw = String::from_utf8_lossy(&b).into_owned();
                         if raw.contains("\r\n") { raw.replace("\r\n", "\n") } else { raw }
                     });
@@ -985,7 +1154,7 @@ impl App {
                 if let Some(i) = self.active() {
                     let at = TextEditStateExt::selection(ctx, self.view_id(self.layout.focused, i)).1;
                     if !self.request_completion(i, at, None) {
-                        self.notify("No language server for this file");
+                        self.notify("No language server or snippets for this file");
                     }
                 }
             }
@@ -1000,6 +1169,56 @@ impl App {
                 }
             }
             Cmd::NextProblem => self.next_problem(ctx),
+            Cmd::FormatDocument => {
+                if let Some(i) = self.active() {
+                    if !self.settings.lsp || !self.start_format(i, false, ctx) {
+                        let starting = self.docs[i].path.as_ref().map(|p| self.lsp.attached(p) && !self.lsp.can_format(p)).unwrap_or(false);
+                        self.notify(match self.docs[i].path.as_ref().and_then(|p| self.lsp.status(p)) {
+                            Some((name, state)) if starting && state.starts_with("starting") => format!("{name} is still starting"),
+                            Some((name, _)) => format!("{name} can't format this file"),
+                            None => "No language server for this file can format it".to_string(),
+                        });
+                    }
+                }
+            }
+            Cmd::ToggleFormatOnSave => {
+                self.settings.format_on_save = !self.settings.format_on_save;
+                self.notify(if self.settings.format_on_save { "Format on Save on" } else { "Format on Save off" });
+            }
+            Cmd::RenameSymbol => self.start_rename(ctx),
+            Cmd::ShowExtensions => {
+                self.settings.show_sidebar = true;
+                self.side = SideView::Extensions;
+            }
+            Cmd::ReloadExtensions => {
+                self.reload_extensions();
+                let n = self.ext.list.iter().filter(|e| e.enabled).count();
+                let problems = self.ext.problem_count() + self.hl.problems.len();
+                self.notify(if problems > 0 { format!("{n} extension(s) loaded, {problems} problem(s): see Extensions") } else { format!("{n} extension(s) loaded") });
+            }
+            Cmd::InstallExtensionFolder => {
+                if let Some(dir) = rfd::FileDialog::new().set_title("Choose an extension folder").pick_folder() {
+                    match ext::install_from_folder(&dir) {
+                        Ok(name) => {
+                            self.reload_extensions();
+                            self.notify(format!("Installed {name}"));
+                        }
+                        Err(e) => self.modal = Some(Modal::Message(e)),
+                    }
+                }
+            }
+            Cmd::InstallExtensionGit => {
+                self.modal = Some(Modal::Input { title: "Git URL of the extension".into(), value: String::new(), kind: InputKind::ExtensionGit, focus: true });
+            }
+            Cmd::NewExtension => {
+                self.modal = Some(Modal::Input { title: "Name of the new extension".into(), value: String::new(), kind: InputKind::NewExtension, focus: true });
+            }
+            Cmd::OpenExtensionsFolder => {
+                if let Some(dir) = ext::extensions_dir() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    self.open_folder(dir);
+                }
+            }
             Cmd::ShowLanguages | Cmd::Shortcuts => self.open_palette(PalMode::Info { shortcuts: cmd == Cmd::Shortcuts }, ""),
             Cmd::Find => {
                 let sel = self.selected_text(ctx);
@@ -1036,6 +1255,12 @@ impl App {
             Cmd::ZoomReset => self.settings.font_size = 14.0,
             Cmd::ToggleWrap => self.settings.word_wrap = !self.settings.word_wrap,
             Cmd::ToggleMinimap => self.settings.minimap = !self.settings.minimap,
+            Cmd::ToggleBreadcrumbs => self.settings.breadcrumbs = !self.settings.breadcrumbs,
+            Cmd::GotoSymbol => self.open_palette(PalMode::Symbols, ""),
+            Cmd::ShowOutline => {
+                self.settings.show_sidebar = true;
+                self.side = SideView::Outline;
+            }
             Cmd::ToggleAutoSave => {
                 self.settings.auto_save = !self.settings.auto_save;
                 self.notify(if self.settings.auto_save { "Auto Save on" } else { "Auto Save off" });
@@ -1046,7 +1271,7 @@ impl App {
             }
             Cmd::ToggleComment => {
                 let syntax = self.active().map(|i| self.docs[i].syntax.clone()).unwrap_or_default();
-                let (line, block) = edit_ops::comment_tokens(&syntax);
+                let (line, block) = ext::comments_for(&syntax).unwrap_or_else(|| edit_ops::comment_tokens(&syntax));
                 self.apply_edit(|t, s| Some(edit_ops::toggle_comment(t, s, line, block)), ctx);
             }
             Cmd::Indent => self.apply_edit(|t, s| Some(edit_ops::indent(t, if s.0 == s.1 { (s.0, s.0) } else { s }, &unit)).map(|mut e| {
@@ -1066,6 +1291,10 @@ impl App {
             Cmd::MoveLineDown => self.apply_edit(|t, s| edit_ops::move_lines(t, s, 1), ctx),
             Cmd::DuplicateLine => self.apply_edit(|t, s| Some(edit_ops::duplicate_lines(t, s)), ctx),
             Cmd::DeleteLine => self.apply_edit(|t, s| Some(edit_ops::delete_lines(t, s)), ctx),
+            Cmd::ToggleDevices => {
+                self.settings.show_devices = !self.settings.show_devices;
+            }
+            Cmd::DevicesStop => self.devices.stop_run(),
             Cmd::ToggleClaude => {
                 self.settings.show_claude = !self.settings.show_claude;
                 self.claude.focus_input = self.settings.show_claude;
@@ -1172,10 +1401,38 @@ impl App {
             Cmd::MoveToPrevGroup => self.move_to_group(false, ctx),
             Cmd::Fold | Cmd::Unfold | Cmd::ToggleFold | Cmd::FoldAll | Cmd::UnfoldAll => self.fold_cmd(cmd, ctx),
             Cmd::ExpandSelection | Cmd::ShrinkSelection => self.select_cmd(cmd == Cmd::ExpandSelection, ctx),
+            Cmd::AddNextOccurrence | Cmd::SelectAllOccurrences | Cmd::AddCursorAbove | Cmd::AddCursorBelow | Cmd::CursorsAtLineEnds | Cmd::UndoCursor => {
+                self.cursor_cmd(cmd, ctx)
+            }
         }
     }
 
     // -------------------------------------------------------------- folding & selection
+
+    /// Multi-cursor commands: Cmd+D, select all occurrences, cursors above/below, …
+    fn cursor_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
+        let Some(i) = self.active() else { return };
+        let view = self.view_id(self.layout.focused, i);
+        let d = &mut self.docs[i];
+        let cur = load_cursors(ctx, view, &d.text);
+        let next = match cmd {
+            Cmd::AddNextOccurrence => multi_cursor::select_next(&d.text, &cur),
+            Cmd::SelectAllOccurrences => multi_cursor::select_all(&d.text, &cur),
+            Cmd::AddCursorAbove | Cmd::AddCursorBelow => Some(multi_cursor::add_vertical(&d.text, &cur, cmd == Cmd::AddCursorAbove)),
+            Cmd::CursorsAtLineEnds => Some(multi_cursor::line_ends(&d.text, &cur)),
+            Cmd::UndoCursor if cur.len() > 1 => {
+                let mut c = cur.clone();
+                c.sels.pop();
+                Some(c)
+            }
+            _ => None,
+        };
+        let Some(next) = next else { return };
+        let p = next.primary();
+        // The jump moves the primary cursor, scrolls to it and opens folds around it.
+        d.jump = Some((p.anchor, p.head));
+        store_cursors(ctx, view, &d.text, next, false);
+    }
 
     fn fold_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
         let Some(i) = self.active() else { return };
@@ -1265,6 +1522,11 @@ impl App {
                     d.folds.pending = 0;
                 }
                 if hash_text(&d.text) == r.key {
+                    // Files without a grammar keep what the language server sent.
+                    if !r.symbols.is_empty() || outline::has_local_symbols(Lang::detect(d.path.as_deref(), &d.syntax), d.path.as_deref(), &d.syntax) {
+                        d.outline.symbols = r.symbols;
+                        d.outline.lines = d.text.split('\n').count();
+                    }
                     let f = &mut d.folds;
                     f.ranges = r.ranges;
                     f.key = r.key;
@@ -1283,6 +1545,14 @@ impl App {
         for i in shown {
         let Some(d) = self.docs.get_mut(i) else { continue };
         let key = hash_text(&d.text);
+        // No grammar for this file: ask the language server for the outline instead.
+        if self.settings.lsp && d.outline.lsp_key != key && now - d.last_edit > 0.4 {
+            if let Some(p) = d.path.as_deref() {
+                if !outline::has_local_symbols(Lang::detect(Some(p), &d.syntax), Some(p), &d.syntax) && self.lsp.attached(p) && self.lsp.document_symbols(p, key) {
+                    d.outline.lsp_key = key;
+                }
+            }
+        }
         if key != d.folds.key && d.folds.pending != key {
             if now - d.last_edit < 0.15 && d.folds.key != 0 {
                 ctx.request_repaint_after(std::time::Duration::from_millis(160));
@@ -1290,7 +1560,7 @@ impl App {
             }
             d.folds.pending = key;
             let lang = Lang::detect(d.path.as_deref(), &d.syntax);
-            self.folding.submit(syntax_tree::FoldJob { doc: d.id.value(), key, lang, text: d.text.clone(), tab_size: tab }, ctx);
+            self.folding.submit(syntax_tree::FoldJob { doc: d.id.value(), key, lang, text: d.text.clone(), tab_size: tab, path: d.path.clone(), syntax: d.syntax.clone() }, ctx);
         }
         }
     }
@@ -1374,7 +1644,7 @@ impl App {
                             // Bring open, unmodified files up to date with what was pulled.
                             for d in &mut self.docs {
                                 if d.dirty() { continue; }
-                                if let Some(t) = d.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+                                if let Some(t) = d.path.as_ref().and_then(|p| rfs::read_to_string(p).ok()) {
                                     let t = t.replace("\r\n", "\n");
                                     if t != d.text { d.saved = Saved::of(&t); d.text = t; }
                                 }
@@ -1551,7 +1821,7 @@ impl App {
                 ui.add_space(8.0);
             }
         });
-        if let Some(p) = open.filter(|p| p.is_file()) {
+        if let Some(p) = open.filter(|p| rfs::is_file(p)) {
             self.open_file(&p);
         }
         if let Some((what, path)) = action {
@@ -1568,6 +1838,346 @@ impl App {
     }
 
     /// New terminals start in the open folder, else the active file's folder, else the home folder.
+    // -------------------------------------------------------------- extensions
+
+    /// Grammar name and LSP language id of the active file.
+    fn active_language(&self) -> (String, Option<&'static str>) {
+        let Some(i) = self.active() else { return (String::new(), None) };
+        let d = &self.docs[i];
+        let lang = d.path.as_deref().and_then(|p| lsp::language_id(p, &d.syntax));
+        (d.syntax.clone(), lang)
+    }
+
+    /// Extension snippets for a document, as completion items.
+    fn snippet_items(&self, i: usize) -> Vec<lsp::CompletionItem> {
+        let d = &self.docs[i];
+        let lang = d.path.as_deref().and_then(|p| lsp::language_id(p, &d.syntax));
+        self.ext
+            .snippets_for(&d.syntax, lang)
+            .into_iter()
+            .map(|s| lsp::CompletionItem {
+                label: s.prefix.clone(),
+                detail: if s.description.is_empty() { s.name.clone() } else { s.description.clone() },
+                kind: 15,
+                filter: s.prefix.clone(),
+                sort: format!("~{}", s.prefix),
+                insert: s.body.clone(),
+                snippet: true,
+                edit: None,
+                additional: vec![],
+                preselect: false,
+            })
+            .collect()
+    }
+
+    /// Read the extensions folder again and rebuild everything that depends on it.
+    fn reload_extensions(&mut self) {
+        self.ext = Registry::load(&self.settings.disabled_extensions);
+        self.hl = Highlighting::with_extensions(&self.ext.grammar_files, &self.ext.theme_files);
+        for d in &mut self.docs {
+            if d.path.is_some() {
+                d.syntax = self.hl.detect(d.path.as_deref(), &d.text);
+            } else if self.hl.syntaxes.find_syntax_by_name(&d.syntax).is_none() {
+                d.syntax = "Plain Text".into();
+            }
+            d.hl = DocHighlight::default();
+            d.minimap.clear();
+        }
+        self.theme_applied.clear();
+        self.completion = None;
+        if self.settings.lsp {
+            self.lsp.restart();
+        }
+    }
+
+    /// Run an extension's command, by index into `Registry::commands`.
+    fn run_ext(&mut self, k: usize, ctx: &egui::Context) {
+        let Some(c) = self.ext.commands.get(k).cloned() else { return };
+        let active = self.active();
+        if c.cmd.save {
+            if let Some(i) = active.filter(|i| self.docs[*i].path.is_some() && self.docs[*i].dirty()) {
+                self.save(i, false);
+            }
+        }
+        let mut vars = ext::Vars { workspace: self.ws.as_ref().map(|w| w.root.clone()), ..Default::default() };
+        let mut sel = (0, 0);
+        if let Some(i) = active {
+            let d = &self.docs[i];
+            let s = TextEditStateExt::selection(ctx, self.view_id(self.layout.focused, i));
+            sel = (s.0.min(s.1), s.0.max(s.1));
+            vars.file = d.path.clone();
+            vars.line = edit_ops::line_col(&d.text, s.1).0;
+            vars.selected = d.text.chars().skip(sel.0).take(sel.1 - sel.0).collect();
+        }
+        let line = ext::expand(&c.cmd.run, &vars, &c.ext_dir);
+        let cwd = ext::cwd_for(&c.cmd, &vars).or_else(|| self.terminal_cwd());
+        use ext::Output;
+        if c.cmd.output == Output::Terminal {
+            self.term.run_command(&line, cwd.as_deref(), ctx);
+            return;
+        }
+        let needs_doc = matches!(c.cmd.output, Output::ReplaceSelection | Output::ReplaceDocument | Output::Insert);
+        let Some(i) = active.or(if needs_doc { None } else { Some(usize::MAX) }) else {
+            self.notify("Open a file first");
+            return;
+        };
+        let (input, hash, path) = match self.docs.get(i) {
+            Some(d) => {
+                // Stdin gets the selection, or the whole file when nothing is selected.
+                let input = if c.cmd.output == Output::ReplaceDocument || sel.0 == sel.1 { d.text.clone() } else { vars.selected.clone() };
+                (input, text_hash(&d.text), d.path.clone())
+            }
+            None => (String::new(), 0, None),
+        };
+        let rx = ext::run_captured(c.cmd.title.clone(), line, cwd, input, c.cmd.output, ctx.clone());
+        self.ext_jobs.push(ExtJob { rx, doc: i, path, hash, sel });
+    }
+
+    /// Apply what finished extension commands and installs sent back.
+    fn poll_extensions(&mut self, _ctx: &egui::Context) {
+        use ext::Output;
+        let mut done = vec![];
+        self.ext_jobs.retain(|j| match j.rx.try_recv() {
+            Ok(r) => {
+                done.push((r, j.doc, j.path.clone(), j.hash, j.sel));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for (r, i, path, hash, sel) in done {
+            let out = match r.result {
+                Ok(o) => o,
+                Err(e) => {
+                    self.modal = Some(Modal::Message(format!("{}\n\n{e}", r.title)));
+                    continue;
+                }
+            };
+            match r.output {
+                Output::Message => {
+                    let t = out.trim();
+                    if t.is_empty() {
+                        self.notify(format!("{}: done", r.title));
+                    } else if !t.contains('\n') && t.chars().count() <= 100 {
+                        self.notify(t.to_string());
+                    } else {
+                        self.modal = Some(Modal::Message(t.to_string()));
+                    }
+                }
+                Output::NewFile => {
+                    self.new_untitled();
+                    if let Some(j) = self.active() {
+                        self.docs[j].text = out;
+                        self.docs[j].jump = Some((0, 0));
+                    }
+                }
+                Output::ReplaceSelection | Output::ReplaceDocument | Output::Insert => {
+                    let ok = self.docs.get(i).map(|d| d.path == path && text_hash(&d.text) == hash).unwrap_or(false);
+                    if !ok {
+                        self.notify(format!("{}: the file changed while it ran, so its output wasn't applied", r.title));
+                        continue;
+                    }
+                    let d = &mut self.docs[i];
+                    let (a, b) = match r.output {
+                        Output::Insert => (sel.1, sel.1),
+                        Output::ReplaceSelection if sel.0 != sel.1 => sel,
+                        _ => (0, d.text.chars().count()),
+                    };
+                    let replaced: String = d.text.chars().skip(a).take(b - a).collect();
+                    let mut new = out;
+                    // `sort`, `jq` & co. end with a newline: keep the line structure the selection had.
+                    if !replaced.ends_with('\n') && new.ends_with('\n') && (b - a < d.text.chars().count() || r.output == Output::Insert) {
+                        new.pop();
+                        if new.ends_with('\r') {
+                            new.pop();
+                        }
+                    }
+                    if new == replaced {
+                        self.notify(format!("{}: no changes", r.title));
+                        continue;
+                    }
+                    let (ba, bb) = (edit_ops::char_to_byte(&d.text, a), edit_ops::char_to_byte(&d.text, b));
+                    let n = new.chars().count();
+                    d.text.replace_range(ba..bb, &new);
+                    d.last_edit = 0.0;
+                    d.jump = Some(if r.output == Output::Insert { (a + n, a + n) } else if b - a < d.text.chars().count() && sel.0 != sel.1 { (a, a + n) } else { (sel.1.min(d.text.chars().count()), sel.1.min(d.text.chars().count())) });
+                }
+                Output::Terminal => {}
+            }
+        }
+        if let Some(rx) = &self.ext_install {
+            match rx.try_recv() {
+                Ok(Ok(name)) => {
+                    self.ext_install = None;
+                    self.reload_extensions();
+                    self.notify(format!("Installed {name}"));
+                }
+                Ok(Err(e)) => {
+                    self.ext_install = None;
+                    self.modal = Some(Modal::Message(e));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.ext_install = None,
+            }
+        }
+    }
+
+    fn extensions_ui(&mut self, ui: &mut Ui, accent: Color32) {
+        ui.horizontal(|ui| {
+            let n = self.ext.list.len();
+            ui.label(RichText::new(if n == 1 { "1 installed".to_string() } else { format!("{n} installed") }).size(12.0).weak());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::small(ui, Icon::Refresh, "Reload extensions").clicked() {
+                    self.pending_cmds.push(Cmd::ReloadExtensions);
+                }
+                if icons::small(ui, Icon::Folder, "Open the extensions folder").clicked() {
+                    self.pending_cmds.push(Cmd::OpenExtensionsFolder);
+                }
+                if icons::small(ui, Icon::Plus, "Create a new extension").clicked() {
+                    self.pending_cmds.push(Cmd::NewExtension);
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            if ui.small_button("Install from folder…").clicked() {
+                self.pending_cmds.push(Cmd::InstallExtensionFolder);
+            }
+            if ui.small_button("From Git URL…").clicked() {
+                self.pending_cmds.push(Cmd::InstallExtensionGit);
+            }
+        });
+        if self.ext_install.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Installing…").small());
+            });
+        }
+        ui.add_space(4.0);
+        if self.ext.list.len() > 4 {
+            ui.add(TextEdit::singleline(&mut self.ext_filter).hint_text("Filter installed extensions").desired_width(f32::INFINITY));
+            ui.add_space(4.0);
+        }
+        let warn = severity_color(2);
+        for p in &self.hl.problems {
+            ui.colored_label(warn, RichText::new(p).small());
+        }
+        if self.ext.list.is_empty() {
+            ui.add_space(10.0);
+            ui.label("No extensions yet.");
+            ui.add_space(4.0);
+            ui.label(RichText::new("Extensions add languages, grammars, color themes, snippets, language servers and commands without changing Polyglot. Create one to see how they work, or install one from a folder or a Git repository.").small().weak());
+            if let Some(dir) = ext::extensions_dir() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(dir.display().to_string()).small().monospace().weak());
+            }
+            return;
+        }
+        let filter = self.ext_filter.trim().to_lowercase();
+        let mut toggle: Option<(String, bool)> = None;
+        let mut open_card: Option<Option<String>> = None;
+        let mut uninstall: Option<(PathBuf, String)> = None;
+        let mut open_file: Option<PathBuf> = None;
+        let mut run: Option<usize> = None;
+        let mut themes = false;
+        let card_bg = ui.visuals().faint_bg_color;
+        ScrollArea::vertical().auto_shrink(false).id_salt("extensions").show(ui, |ui| {
+            for e in &self.ext.list {
+                let m = &e.manifest;
+                if !filter.is_empty() && !format!("{} {} {}", m.name, m.id, m.description).to_lowercase().contains(&filter) {
+                    continue;
+                }
+                let is_open = self.ext_open.as_deref() == Some(e.id());
+                let broken = !e.enabled && !self.settings.disabled_extensions.iter().any(|d| d == e.id());
+                let resp = egui::Frame::new().fill(card_bg).corner_radius(10.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let name_color = if e.enabled { ui.visuals().strong_text_color() } else { ui.visuals().text_color().gamma_multiply(0.55) };
+                        ui.label(RichText::new(&m.name).strong().color(name_color));
+                        if !m.version.is_empty() {
+                            ui.label(RichText::new(format!("v{}", m.version)).small().weak());
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut on = e.enabled;
+                            let r = ui.add_enabled(!broken, egui::Checkbox::without_text(&mut on));
+                            let r = r.on_hover_text(if broken { "Fix the problems below, then reload" } else if e.enabled { "Turn off" } else { "Turn on" });
+                            if r.changed() {
+                                toggle = Some((e.id().to_string(), on));
+                            }
+                        });
+                    });
+                    if !m.description.is_empty() {
+                        ui.label(RichText::new(&m.description).small());
+                    }
+                    ui.label(RichText::new(e.summary()).small().color(if e.enabled { accent } else { ui.visuals().weak_text_color() }));
+                    for p in &e.problems {
+                        ui.colored_label(warn, RichText::new(p).small());
+                    }
+                    if is_open {
+                        ui.add_space(4.0);
+                        let c = &m.contributes;
+                        if !m.author.is_empty() {
+                            ui.label(RichText::new(format!("by {}", m.author)).small().weak());
+                        }
+                        for l in &c.languages {
+                            let exts: Vec<String> = l.extensions.iter().map(|x| format!(".{}", x.trim_start_matches('.'))).chain(l.filenames.iter().cloned()).collect();
+                            let name = if l.name.is_empty() { &l.id } else { &l.name };
+                            ui.label(RichText::new(format!("Language  {name}  {}", exts.join(" "))).small());
+                        }
+                        for s in &c.language_servers {
+                            let found = ext::server_for(s.languages.first().map(String::as_str).unwrap_or("")).is_some();
+                            ui.label(RichText::new(format!("Server  {} {}  for {}", s.command, s.args.join(" "), s.languages.join(", "))).small()).on_hover_text(if found { "Starts when you open a matching file" } else { "" });
+                        }
+                        for (k, cmd) in self.ext.commands.iter().enumerate().filter(|(_, x)| x.ext_dir == e.dir) {
+                            let key = cmd.shortcut.map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                            if ui.link(RichText::new(format!("▶ {}  {key}", cmd.cmd.title)).small()).on_hover_text(&cmd.cmd.run).clicked() {
+                                run = Some(k);
+                            }
+                        }
+                        if !c.themes.is_empty() && ui.link(RichText::new("Pick a color theme…").small()).clicked() {
+                            themes = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Edit manifest").clicked() {
+                                open_file = Some(e.dir.join(ext::MANIFEST));
+                            }
+                            if ui.small_button("Uninstall").clicked() {
+                                uninstall = Some((e.dir.clone(), m.name.clone()));
+                            }
+                        });
+                    }
+                });
+                let click = ui.interact(resp.response.rect, Id::new(("ext-card", e.id())), Sense::click());
+                if click.clicked() {
+                    open_card = Some(if is_open { None } else { Some(e.id().to_string()) });
+                }
+                ui.add_space(6.0);
+            }
+        });
+        if let Some(o) = open_card {
+            self.ext_open = o;
+        }
+        if let Some((id, on)) = toggle {
+            self.settings.disabled_extensions.retain(|d| *d != id);
+            if !on {
+                self.settings.disabled_extensions.push(id);
+            }
+            self.reload_extensions();
+        }
+        if let Some((dir, name)) = uninstall {
+            self.modal = Some(Modal::ConfirmUninstall(dir, name));
+        }
+        if let Some(p) = open_file {
+            self.open_file(&p);
+        }
+        if let Some(k) = run {
+            self.run_ext(k, ui.ctx());
+        }
+        if themes {
+            self.pending_cmds.push(Cmd::PickTheme);
+        }
+    }
+
     fn terminal_cwd(&self) -> Option<PathBuf> {
         self.ws.as_ref().map(|w| w.root.clone())
             .or_else(|| self.active().and_then(|i| self.docs[i].path.as_ref()?.parent().map(Path::to_path_buf)))
@@ -1577,7 +2187,7 @@ impl App {
     fn target_dir(&self) -> Option<PathBuf> {
         let ws = self.ws.as_ref()?;
         Some(match &self.selected {
-            Some(p) if p.is_dir() => p.clone(),
+            Some(p) if rfs::is_dir(p) => p.clone(),
             Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_else(|| ws.root.clone()),
             None => ws.root.clone(),
         })
@@ -1626,7 +2236,7 @@ impl App {
         let mut conflicts = vec![];
         for d in &mut self.docs {
             let Some(p) = &d.path else { continue };
-            let Ok(raw) = std::fs::read_to_string(p) else { continue };
+            let Ok(raw) = rfs::read_to_string(p) else { continue };
             let text = if raw.contains("\r\n") { raw.replace("\r\n", "\n") } else { raw };
             if text == d.text {
                 continue;
@@ -1656,6 +2266,8 @@ impl App {
         // terminal's own shortcuts and (on macOS) Cmd shortcuts still reach the editor.
         let in_term = self.term.open && self.term.focused;
         let mut fired = None;
+        let mut fired_ext = None;
+        let (grammar, lang) = self.active_language();
         ctx.input_mut(|i| {
             for (cmd, _, shortcut) in COMMANDS {
                 if let Some(s) = shortcut {
@@ -1668,7 +2280,23 @@ impl App {
                     }
                     if i.consume_shortcut(s) {
                         fired = Some(*cmd);
+                        // On macOS, Option+letter also types a character (Option+Shift+F is "Ï").
+                        if s.modifiers.alt {
+                            i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+                        }
                         break;
+                    }
+                }
+            }
+            // Extension shortcuts come after the built-in ones, so they can't take over a built-in key.
+            if fired.is_none() && fired_ext.is_none() && !palette_open && !in_term {
+                let (grammar, lang) = (grammar.as_str(), lang);
+                for (k, c) in self.ext.commands.iter().enumerate() {
+                    if let Some(s) = &c.shortcut {
+                        if Registry::applies(&c.cmd, grammar, lang) && i.consume_shortcut(s) {
+                            fired_ext = Some(k);
+                            break;
+                        }
                     }
                 }
             }
@@ -1685,6 +2313,9 @@ impl App {
         if let Some(c) = fired {
             self.run(c, ctx);
         }
+        if let Some(k) = fired_ext {
+            self.run_ext(k, ctx);
+        }
         // Chord-free extras: Ctrl+K Ctrl+T style chords are replaced by palette entries.
     }
 
@@ -1695,10 +2326,16 @@ impl App {
     }
 
     fn palette_items(&mut self, ctx: &egui::Context) {
+        let (grammar, lang) = self.active_language();
         let Some(p) = &mut self.palette else { return };
         // Typing ">" in quick open switches to commands, like VS Code; ":" goes to a line.
         if p.mode == PalMode::Files && p.query.starts_with('>') {
             p.mode = PalMode::Commands;
+            p.query = p.query[1..].to_string();
+            p.last_query = None;
+        }
+        if p.mode == PalMode::Files && p.query.starts_with('@') {
+            p.mode = PalMode::Symbols;
             p.query = p.query[1..].to_string();
             p.last_query = None;
         }
@@ -1718,7 +2355,7 @@ impl App {
         match &p.mode {
             PalMode::Files => {
                 if let Some(ws) = &self.ws {
-                    let recent: Vec<&PathBuf> = self.settings.recent.iter().filter(|r| r.starts_with(&ws.root) && r.is_file()).collect();
+                    let recent: Vec<&PathBuf> = self.settings.recent.iter().filter(|r| r.starts_with(&ws.root) && rfs::is_file(r)).collect();
                     if q.is_empty() {
                         for r in &recent {
                             let name = r.file_name().unwrap().to_string_lossy().into_owned();
@@ -1750,6 +2387,15 @@ impl App {
                         items.push((score, item(label.to_string(), String::new(), hint, m, PalAction::Run(*cmd))));
                     }
                 }
+                for (k, c) in self.ext.commands.iter().enumerate() {
+                    if !Registry::applies(&c.cmd, &grammar, lang) {
+                        continue;
+                    }
+                    if let Some((score, m)) = fuzzy(&q, &c.cmd.title) {
+                        let hint = c.shortcut.map(|s| ctx.format_shortcut(&s)).unwrap_or_default();
+                        items.push((score, item(c.cmd.title.clone(), c.ext_name.clone(), hint, m, PalAction::RunExt(k))));
+                    }
+                }
             }
             PalMode::Themes { original } => {
                 for name in &self.hl.theme_names {
@@ -1777,6 +2423,24 @@ impl App {
                     match (parts.next().flatten(), parts.next().flatten()) {
                         (Some(l), c) => items.push((0, item(format!("Go to line {}{}", l.min(total), c.map(|c| format!(", column {c}")).unwrap_or_default()), String::new(), String::new(), vec![], PalAction::Line(l.min(total).max(1), c.unwrap_or(1))))),
                         _ => items.push((0, item(format!("Current line: {}. Type a line number between 1 and {total}.", self.layout.focused().cursor.0), String::new(), String::new(), vec![], PalAction::None))),
+                    }
+                }
+            }
+            PalMode::Symbols => {
+                if let Some(i) = self.layout.focused().active {
+                    let syms = &self.docs[i].outline.symbols;
+                    let cur = outline::chain_at(syms, self.layout.focused().cursor.0.saturating_sub(1)).last().copied();
+                    for (k, s) in syms.iter().enumerate() {
+                        if let Some((score, m)) = fuzzy(&q, &s.name) {
+                            let indent = if q.is_empty() { "  ".repeat(s.depth as usize) } else { String::new() };
+                            let shift = indent.chars().count();
+                            let detail = if q.is_empty() { String::new() } else { outline::container_path(syms, k) };
+                            let hint = if Some(k) == cur && q.is_empty() { "current".to_string() } else { format!("{}  {}", s.kind.badge(), s.kind.label()) };
+                            items.push((score, item(format!("{indent}{}", s.name), detail, hint, m.into_iter().map(|x| x + shift).collect(), PalAction::Symbol(s.line, s.col))));
+                        }
+                    }
+                    if items.is_empty() && q.is_empty() {
+                        items.push((0, item("No symbols found in this file".into(), String::new(), String::new(), vec![], PalAction::None)));
                     }
                 }
             }
@@ -1887,7 +2551,7 @@ impl App {
         let screen = ctx.content_rect();
         let width = (screen.width() - 40.0).min(640.0);
         let placeholder = match p.mode {
-            PalMode::Files => "Search files by name (type > for commands, : for a line)",
+            PalMode::Files => "Search files by name (type > for commands, @ for symbols, : for a line)",
             PalMode::Commands => "Type the name of a command to run",
             PalMode::Themes { .. } => "Select Color Theme (Up/Down to preview)",
             PalMode::Languages => "Select Language Mode",
@@ -1898,6 +2562,7 @@ impl App {
             PalMode::Servers => "Language servers found on this computer (type to filter)",
             PalMode::DebugConfigs => "Pick a debug configuration to start",
             PalMode::Debuggers => "Debug adapters found on this computer",
+            PalMode::Symbols => "Go to a symbol in this file",
         };
         let mut clicked_outside = false;
         let resp = egui::Area::new(Id::new("palette"))
@@ -1906,7 +2571,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(6.0).show(ui, |ui| {
                     ui.set_width(width);
-                    let prefix = match p.mode { PalMode::Commands => ">", PalMode::GotoLine => ":", _ => "" };
+                    let prefix = match p.mode { PalMode::Commands => ">", PalMode::GotoLine => ":", PalMode::Symbols => "@", _ => "" };
                     ui.horizontal(|ui| {
                         if !prefix.is_empty() {
                             ui.label(RichText::new(prefix).monospace().strong());
@@ -1917,7 +2582,7 @@ impl App {
                             p.focus = false;
                         }
                         // Backspace on an empty command query goes back to file search
-                        if p.query.is_empty() && p.mode == PalMode::Commands && ui.input(|i| i.key_pressed(Key::Backspace)) {
+                        if p.query.is_empty() && matches!(p.mode, PalMode::Commands | PalMode::Symbols) && ui.input(|i| i.key_pressed(Key::Backspace)) {
                             p.mode = PalMode::Files;
                             p.last_query = None;
                         }
@@ -2000,6 +2665,7 @@ impl App {
                     self.open_file(&path);
                 }
                 Some(PalAction::Run(c)) => self.run(c, ctx),
+                Some(PalAction::RunExt(k)) => self.run_ext(k, ctx),
                 Some(PalAction::Theme(t)) => self.settings.theme = t,
                 Some(PalAction::Language(l)) => {
                     if let Some(i) = self.active() {
@@ -2023,6 +2689,11 @@ impl App {
                     }
                     self.debug_start(ctx);
                 }
+                Some(PalAction::Symbol(l, c)) => {
+                    if let Some(i) = self.active() {
+                        self.goto_line_col(i, l, c);
+                    }
+                }
                 Some(PalAction::None) | None => {
                     if mode == PalMode::GotoLine {
                         self.palette = None;
@@ -2042,6 +2713,9 @@ impl App {
                 if ui.button("Open Folder…").clicked() {
                     self.pending_cmds.push(Cmd::OpenFolder);
                 }
+                if ui.button("Connect to SSH Host…").clicked() {
+                    self.pending_cmds.push(Cmd::ConnectSsh);
+                }
             });
             return;
         };
@@ -2056,7 +2730,7 @@ impl App {
                     self.pending_cmds.push(Cmd::NewFolder);
                 }
                 if icons::small(ui, Icon::NewFile, "New File").clicked() {
-                    let dir = match &self.selected { Some(p) if p.is_dir() => p.clone(), Some(p) => p.parent().unwrap_or(&root).to_path_buf(), None => root.clone() };
+                    let dir = match &self.selected { Some(p) if rfs::is_dir(p) => p.clone(), Some(p) => p.parent().unwrap_or(&root).to_path_buf(), None => root.clone() };
                     self.modal = Some(Modal::Input { title: "New file name".into(), value: String::new(), kind: InputKind::NewFile(dir), focus: true });
                 }
             });
@@ -2084,8 +2758,11 @@ impl App {
             }
             stack.clear();
             walk(ws, &root, 0, &mut rows);
+            if let Some(e) = &ws.error {
+                ui.label(RichText::new(e).color(Color32::from_rgb(235, 110, 100)).size(12.0));
+            }
             if rows.is_empty() {
-                ui.weak("This folder is empty.");
+                ui.weak(if ws.indexing() && ws.is_remote() { "Loading…" } else { "This folder is empty." });
             }
             for (e, depth) in rows {
                 let selected = self.selected.as_ref() == Some(&e.path) || (self.selected.is_none() && active_path.as_ref() == Some(&e.path));
@@ -2320,9 +2997,9 @@ impl App {
                 d.text = re.replace_all(&d.text, rep.as_str()).into_owned();
                 let i = self.docs.iter().position(|d| d.path.as_ref() == Some(&p)).unwrap();
                 self.save(i, false);
-            } else if let Ok(t) = std::fs::read_to_string(&p) {
+            } else if let Ok(t) = rfs::read_to_string(&p) {
                 n += re.find_iter(&t).count();
-                let _ = std::fs::write(&p, re.replace_all(&t, rep.as_str()).as_ref());
+                let _ = rfs::write(&p, re.replace_all(&t, rep.as_str()).as_ref());
             }
         }
         self.notify(format!("Replaced {n} occurrences"));
@@ -2466,6 +3143,10 @@ impl App {
                 });
                 tab_bar = Some(r.response.rect);
                 ui.add_space(4.0);
+            }
+            if self.settings.breadcrumbs && self.layout.group(gid).and_then(|g| g.active).is_some() {
+                self.breadcrumbs_ui(ui, gid, accent, actions);
+                ui.add_space(2.0);
             }
             if focused && self.find.is_some() {
                 self.find_bar_ui(ui);
@@ -2783,8 +3464,39 @@ impl App {
             line
         };
 
-        // Keys for the suggestion list come before the editor and the Tab handling below.
+        // Several cursors: keys go to every cursor (before the suggestion list, Tab handling and the TextEdit).
         let focused = ui.memory(|m| m.has_focus(view));
+        let multi = has_extra_cursors(ui.ctx(), view, &d.text);
+        if multi && focused && is_focused && self.palette.is_none() {
+            let first_line = load_cursors(ui.ctx(), view, &d.text).sels.iter().map(|s| s.start()).min().map(|c| edit_ops::line_col(&d.text, c).0).unwrap_or(1);
+            if multi_cursor_keys(ui.ctx(), view, &mut d.text, &unit) {
+                d.last_edit = ui.input(|i| i.time);
+                d.folds.shift(first_line.saturating_sub(1), d.text.split('\n').count());
+                self.completion = None;
+            }
+        }
+        let multi = has_extra_cursors(ui.ctx(), view, &d.text);
+
+        // Alt+click adds a cursor, Shift+Alt+drag selects a column (box) of text.
+        let pre_primary = primary_sel(ui.ctx(), view);
+        let col_id = view.with("column-drag");
+        let (press, alt, shift, down, pointer) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.modifiers.alt, i.modifiers.shift, i.pointer.primary_down(), i.pointer.interact_pos()));
+        let last_geom = ui.ctx().data(|m| m.get_temp::<(egui::Rect, egui::Pos2)>(view.with("text-geom")));
+        if press && alt && shift {
+            if let (Some(pt), Some((rect, gpos))) = (pointer, last_geom) {
+                if rect.contains(pt) {
+                    ui.ctx().data_mut(|m| m.insert_temp(col_id, pt - gpos));
+                }
+            }
+        }
+        let col_anchor = ui.ctx().data(|m| m.get_temp::<Vec2>(col_id)).filter(|_| down);
+        if col_anchor.is_none() {
+            ui.ctx().data_mut(|m| m.remove_temp::<Vec2>(col_id));
+        }
+        let mut col_focus = false;
+
+        // Keys for the suggestion list come before the editor and the Tab handling below.
         let mut take_focus = false;
         let mut accept = None;
         if focused && self.palette.is_none() {
@@ -3078,16 +3790,51 @@ impl App {
                     hide_folded_lines(&mut job, &hidden);
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                TextEdit::multiline(&mut d.text)
+                // Extra selections are painted behind the text, in this slot.
+                let sel_slot = ui.painter().add(egui::Shape::Noop);
+                let output = TextEdit::multiline(&mut d.text)
                     .id(view)
                     .code_editor()
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::symmetric(0, 2))
                     .desired_width(if wrap { ui.available_width() } else { f32::INFINITY })
                     .desired_rows(1)
-                    .lock_focus(true)
+                    // While a column is dragged out the TextEdit must not drag-select on its own.
+                    .interactive(col_anchor.is_none())
+                    // Escape belongs to the editor while there are extra cursors (it removes them).
+                    .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: multi })
                     .layouter(&mut layouter)
-                    .show(ui)
+                    .show(ui);
+                let ctx = ui.ctx().clone();
+                ctx.data_mut(|m| m.insert_temp(view.with("text-geom"), (output.response.rect, output.galley_pos)));
+                let over_text = pointer.is_some_and(|pt| output.response.rect.contains(pt) && ui.clip_rect().contains(pt));
+                if let (Some(anchor), Some(pt)) = (col_anchor, pointer) {
+                    let cur = column_cursors(&output.galley, &d.text, anchor, pt - output.galley_pos);
+                    store_cursors(&ctx, view, &d.text, cur, true);
+                    ctx.memory_mut(|m| m.request_focus(view));
+                    col_focus = true;
+                } else if press && over_text && alt && !shift {
+                    // The TextEdit already put its caret at the click; keep the old one as an extra cursor.
+                    let clicked = primary_sel(&ctx, view);
+                    let mut cur = load_cursors(&ctx, view, &d.text);
+                    *cur.sels.last_mut().unwrap() = pre_primary;
+                    if let Some(k) = cur.sels.iter().position(|s| s.is_empty() && s.head == clicked.head).filter(|_| cur.len() > 1) {
+                        // Alt+click on an existing cursor removes it.
+                        cur.sels.remove(k);
+                        store_cursors(&ctx, view, &d.text, cur, true);
+                    } else {
+                        cur.sels.push(clicked);
+                        cur.normalize();
+                        store_cursors(&ctx, view, &d.text, cur, true);
+                    }
+                } else if press && over_text && !alt {
+                    clear_cursors(&ctx, view);
+                }
+                if has_extra_cursors(&ctx, view, &d.text) || col_anchor.is_some() {
+                    let cur = load_cursors(&ctx, view, &d.text);
+                    paint_cursors(ui, sel_slot, &output.galley, output.galley_pos, &d.text, &cur, col_anchor.is_some());
+                }
+                output
             })
             .inner
         })).inner;
@@ -3113,8 +3860,12 @@ impl App {
             d.last_edit = ui.input(|i| i.time);
             // Keep folds on their lines when lines come and go.
             let new_line = te.cursor_range.map(|r| edit_ops::line_col(&d.text, r.primary.index.0).0).unwrap_or(cursor_line);
-            let new_count = d.text.split('\n').count();
-            d.folds.shift(cursor_line.min(new_line).saturating_sub(1), new_count);
+            let lines_now = d.text.split('\n').count();
+            d.folds.shift(cursor_line.min(new_line).saturating_sub(1), lines_now);
+            if d.outline.lines != 0 && d.outline.lines != lines_now {
+                outline::shift(&mut d.outline.symbols, cursor_line.min(new_line).saturating_sub(1), lines_now as isize - d.outline.lines as isize);
+            }
+            d.outline.lines = lines_now;
             if let (Some(p), Some(old)) = (&doc_path, &before_edit) {
                 self.debug.shift_for_edit(p, old, &d.text);
             }
@@ -3186,7 +3937,7 @@ impl App {
                 g.cursor = c;
             }
         }
-        if take_focus {
+        if take_focus || col_focus {
             self.layout.focused = gid;
         }
 
@@ -3198,12 +3949,18 @@ impl App {
                 self.lsp.sync(p, &d.syntax, &d.text, text_hash(&d.text), ws_root.as_deref());
             }
         }
-        if let (Some(p), Some(c)) = (&path, cursor_now) {
-            if te.response.changed() && self.lsp.attached(p) {
+        let attached = path.as_ref().map(|p| self.lsp.attached(p)).unwrap_or(false);
+        let has_snippets = !attached && {
+            let lang = path.as_deref().and_then(|p| lsp::language_id(p, &d.syntax));
+            !self.ext.snippets_for(&d.syntax, lang).is_empty()
+        };
+        if let Some(c) = cursor_now {
+            if te.response.changed() && (attached || has_snippets) {
                 let typed = if d.text.len() > prev_len && c > 0 { d.text.chars().nth(c - 1) } else { None };
                 let open = self.completion.as_ref().filter(|cp| cp.doc == view);
+                let triggers: &[char] = match &path { Some(p) if attached => self.lsp.trigger_chars(p), _ => &[] };
                 match typed {
-                    Some(ch) if !is_ident(ch) && self.lsp.trigger_chars(p).contains(&ch) => want_completion = Some((c, Some(ch))),
+                    Some(ch) if !is_ident(ch) && triggers.contains(&ch) => want_completion = Some((c, Some(ch))),
                     Some(ch) if is_ident(ch) => match open {
                         None if word_start(&d.text, c) == c - 1 => want_completion = Some((c, None)),
                         Some(cp) if cp.incomplete && !cp.waiting => want_completion = Some((c, None)),
@@ -3394,6 +4151,42 @@ impl App {
                 accept_completion(ui.ctx(), d, &cp, k);
             }
         }
+        // The rename box (F2), under the symbol
+        let mut rename_done: Option<Option<String>> = None;
+        if let Some(rb) = self.rename.as_mut().filter(|r| r.view == view && !r.waiting) {
+            let a = galley.pos_from_cursor(CCursor::new(rb.start)).translate(gpos.to_vec2());
+            let fid = view.with("rename-input");
+            egui::Area::new(view.with("rename")).order(egui::Order::Foreground).fixed_pos(egui::pos2(a.left() - 8.0, a.bottom() + 3.0)).show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(8.0).corner_radius(10.0).show(ui, |ui| {
+                    ui.set_width(320.0);
+                    ui.label(RichText::new("Rename symbol").small().weak());
+                    let te = ui.add(TextEdit::singleline(&mut rb.name).font(font.clone()).desired_width(f32::INFINITY).id(fid));
+                    ui.label(RichText::new("Enter to rename, Esc to cancel").small().weak());
+                    if rb.focus {
+                        rb.focus = false;
+                        te.request_focus();
+                        let mut st = egui::text_edit::TextEditState::load(ui.ctx(), fid).unwrap_or_default();
+                        st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(rb.name.chars().count()))));
+                        st.store(ui.ctx(), fid);
+                    } else if te.lost_focus() {
+                        let enter = ui.input(|inp| inp.key_pressed(Key::Enter));
+                        rename_done = Some(enter.then(|| rb.name.trim().to_string()));
+                    } else if !te.has_focus() {
+                        rename_done = Some(None);
+                    }
+                });
+            });
+        }
+        if let Some(done) = rename_done {
+            let rb = self.rename.take().unwrap();
+            if let (Some(name), Some(p)) = (done, &path) {
+                if !name.is_empty() && name != rb.original && !self.lsp.rename(p, &d.text, text_hash(&d.text), rb.at, &name) {
+                    self.toast = Some(("The language server stopped; rename didn't run".into(), 0.0));
+                }
+            }
+            ui.memory_mut(|m| m.request_focus(view));
+        }
+
         // Cmd/Ctrl+click: go to definition
         if te.response.clicked() && ui.input(|inp| inp.modifiers.command) && self.lsp.attached(path.as_deref().unwrap_or(Path::new(""))) {
             self.pending_cmds.push(Cmd::GotoDefinition);
@@ -3445,35 +4238,44 @@ impl App {
         // Suggestions belong to the focused pane's view of the file.
         let view = self.view_id(self.layout.focused, i);
         let d = &self.docs[i];
-        let Some(p) = d.path.clone() else { return false };
-        if !self.settings.lsp || !self.lsp.completion(&p, &d.text, at, trigger) {
+        let snippets = self.snippet_items(i);
+        let path = d.path.clone();
+        let asked = match &path {
+            Some(p) => self.settings.lsp && self.lsp.completion(p, &d.text, at, trigger),
+            None => false,
+        };
+        // Without a language server, extension snippets still show (but not after `.` and friends).
+        if !asked && (snippets.is_empty() || trigger.is_some()) {
             return false;
         }
         let anchor = word_start(&d.text, at);
         let prev = self.completion.take().filter(|c| c.doc == view && c.anchor == anchor);
-        let (items, shown) = prev.map(|c| (c.items, c.shown)).unwrap_or_default();
+        let (items, shown) = if asked { prev.map(|c| (c.items, c.shown)).unwrap_or_default() } else { (snippets.clone(), vec![]) };
+        let p = path.unwrap_or_default();
         self.completion = Some(Completion {
             doc: view,
             enc: self.lsp.encoding(&p),
             path: p,
             anchor,
             req_at: at,
-            waiting: true,
+            waiting: asked,
             incomplete: false,
             items,
             shown,
             sel: 0,
             prefix: None,
             scroll: true,
+            snippets,
         });
         true
     }
 
-    fn on_lsp(&mut self, ev: lsp::Event) {
+    fn on_lsp(&mut self, ev: lsp::Event, ctx: &egui::Context) {
         match ev {
             lsp::Event::Completion { path, at, items, incomplete, enc } => {
                 if let Some(cp) = self.completion.as_mut().filter(|c| c.path == path && c.req_at == at) {
                     cp.items = items;
+                    cp.items.extend(cp.snippets.iter().cloned());
                     cp.incomplete = incomplete;
                     cp.enc = enc;
                     cp.waiting = false;
@@ -3500,8 +4302,199 @@ impl App {
                     self.hover.text = Some(text);
                 }
             }
+            lsp::Event::Format { path, hash, edits, enc, error } => {
+                let Some(pf) = self.formatting.take_if(|f| f.path == path && f.hash == hash) else { return };
+                let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&path)) else { return };
+                // Edits only fit the text they were computed for.
+                let current = text_hash(&self.docs[i].text) == hash;
+                let changed = if current && error.is_none() { self.apply_lsp_edits(i, &edits, enc, ctx) } else { false };
+                if pf.then_save {
+                    if self.save(i, false) {
+                        self.notify(match &error {
+                            Some(e) => format!("Saved without formatting: {e}"),
+                            None => "Saved".to_string(),
+                        });
+                    }
+                } else {
+                    self.notify(match (&error, changed) {
+                        (Some(e), _) => format!("Format failed: {e}"),
+                        (None, true) => "Formatted".to_string(),
+                        (None, false) => "Already formatted".to_string(),
+                    });
+                }
+            }
+            lsp::Event::PrepareRename { path, at, range, placeholder, enc, error } => {
+                let Some(rb) = self.rename.as_mut().filter(|r| r.path == path && r.at == at && r.waiting) else { return };
+                if let Some(e) = error {
+                    self.rename = None;
+                    self.notify(e);
+                    return;
+                }
+                if let (Some(r), Some(d)) = (range, self.docs.iter().find(|d| d.path.as_ref() == Some(&path))) {
+                    let li = lsp::LineIndex::new(&d.text);
+                    let (s, e) = (li.to_char(&d.text, r.0, enc), li.to_char(&d.text, r.1, enc));
+                    rb.start = s;
+                    rb.original = d.text.chars().skip(s).take(e.saturating_sub(s)).collect();
+                }
+                if let Some(p) = placeholder {
+                    rb.original = p;
+                }
+                if rb.original.is_empty() {
+                    self.rename = None;
+                    self.notify("Put the cursor on a symbol to rename it");
+                    return;
+                }
+                rb.name = rb.original.clone();
+                rb.waiting = false;
+                rb.focus = true;
+            }
+            lsp::Event::Rename { name, changes, enc } => self.apply_rename(&name, changes, enc, ctx),
+            lsp::Event::Symbols { path, key, mut symbols, enc } => {
+                let Some(d) = self.docs.iter_mut().find(|d| d.path.as_deref() == Some(path.as_path())) else { return };
+                // Files with a grammar use Tree-sitter's symbols (fresher, no server round trip).
+                if outline::has_local_symbols(Lang::detect(d.path.as_deref(), &d.syntax), d.path.as_deref(), &d.syntax) || hash_text(&d.text) != key {
+                    return;
+                }
+                let idx = lsp::LineIndex::new(&d.text);
+                for s in &mut symbols {
+                    let start = idx.to_char(&d.text, lsp::Pos { line: s.line as u32, character: 0 }, enc);
+                    let at = idx.to_char(&d.text, lsp::Pos { line: s.line as u32, character: s.col as u32 }, enc);
+                    s.col = at.saturating_sub(start);
+                }
+                d.outline.symbols = symbols;
+                d.outline.lines = d.text.split('\n').count();
+            }
             lsp::Event::Message(m) => self.notify(m),
         }
+    }
+
+    /// Ask the file's language server to format document `i`. With `then_save` the file is
+    /// saved when the edits arrive (or after [`FORMAT_TIMEOUT`]). False if no server can.
+    fn start_format(&mut self, i: usize, then_save: bool, ctx: &egui::Context) -> bool {
+        let d = &self.docs[i];
+        let Some(path) = d.path.clone() else { return false };
+        let hash = text_hash(&d.text);
+        if !self.lsp.format(&path, &d.text, hash, self.settings.tab_size, self.settings.insert_spaces) {
+            return false;
+        }
+        self.formatting = Some(PendingFormat { path, hash, since: ctx.input(|inp| inp.time), then_save });
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(FORMAT_TIMEOUT));
+        true
+    }
+
+    /// Save the file anyway when the formatter doesn't answer in time.
+    fn check_format_timeout(&mut self, ctx: &egui::Context) {
+        let Some(pf) = &self.formatting else { return };
+        let now = ctx.input(|inp| inp.time);
+        if now - pf.since < FORMAT_TIMEOUT {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(FORMAT_TIMEOUT - (now - pf.since) + 0.05));
+            return;
+        }
+        let pf = self.formatting.take().unwrap();
+        if !pf.then_save {
+            self.notify("The formatter took too long");
+            return;
+        }
+        if let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&pf.path)) {
+            if self.save(i, false) {
+                self.notify("Saved (the formatter took too long)");
+            }
+        }
+    }
+
+    /// Apply a language server's edits to document `i`, keeping the cursor of the focused
+    /// pane where it was. Returns whether the text changed.
+    fn apply_lsp_edits(&mut self, i: usize, edits: &[lsp::TextEdit], enc: lsp::Enc, ctx: &egui::Context) -> bool {
+        let focused_here = self.active() == Some(i);
+        let view = self.view_id(self.layout.focused, i);
+        let d = &mut self.docs[i];
+        let (new, spans) = lsp::apply_text_edits(&d.text, edits, enc);
+        if new == d.text {
+            return false;
+        }
+        if focused_here {
+            let (a, b) = TextEditStateExt::selection(ctx, view);
+            let (old_li, new_li) = (lsp::LineIndex::new(&d.text), lsp::LineIndex::new(&new));
+            // A cursor inside a rewritten span keeps its line and column.
+            let map = |ci: usize| {
+                lsp::map_through(&spans, ci).unwrap_or_else(|| new_li.to_char(&new, old_li.to_pos(&d.text, ci, lsp::Enc::Utf32), lsp::Enc::Utf32))
+            };
+            let (a, b) = (map(a), map(b));
+            d.jump = Some((a, b));
+        }
+        d.text = new;
+        d.last_edit = ctx.input(|inp| inp.time);
+        self.completion = None;
+        true
+    }
+
+    /// F2: open the rename box for the symbol under the cursor.
+    fn start_rename(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.active() else { return };
+        let view = self.view_id(self.layout.focused, i);
+        let d = &self.docs[i];
+        let Some(path) = d.path.clone() else { return };
+        if !self.settings.lsp || !self.lsp.can_rename(&path) {
+            self.notify(match self.lsp.status(&path) {
+                Some((name, state)) if state.starts_with("starting") => format!("{name} is still starting"),
+                Some((name, _)) => format!("{name} can't rename symbols"),
+                None => "No language server for this file can rename symbols".to_string(),
+            });
+            return;
+        }
+        let at = TextEditStateExt::selection(ctx, view).1;
+        // The word around the cursor, until the server says otherwise.
+        let chars: Vec<char> = d.text.chars().collect();
+        let start = word_start(&d.text, at.min(chars.len()));
+        let end = (at..chars.len()).find(|&k| !is_ident(chars[k])).unwrap_or(chars.len());
+        let word: String = chars[start..end.max(start)].iter().collect();
+        let hash = text_hash(&d.text);
+        let waiting = self.lsp.prepare_rename(&path, &d.text, hash, at);
+        if !waiting && word.is_empty() {
+            self.notify("Put the cursor on a symbol to rename it");
+            return;
+        }
+        self.completion = None;
+        self.rename = Some(RenameBox { view, path, at, start, original: word.clone(), name: word, waiting, focus: !waiting });
+    }
+
+    /// Apply a rename's edits. Files that aren't open are opened (unsaved, like VS Code),
+    /// so the change can be reviewed and undone before saving.
+    fn apply_rename(&mut self, name: &str, changes: Vec<(PathBuf, Vec<lsp::TextEdit>)>, enc: lsp::Enc, ctx: &egui::Context) {
+        if changes.is_empty() {
+            self.notify("Nothing to rename");
+            return;
+        }
+        let focused = self.layout.focused;
+        let active = self.active();
+        let selected = self.selected.clone();
+        let mut files = 0;
+        let mut edits = 0;
+        for (path, list) in changes {
+            let i = match self.docs.iter().position(|d| d.path.as_ref() == Some(&path)) {
+                Some(i) => i,
+                None => match self.open_file(&path) {
+                    Some(i) => i,
+                    None => continue,
+                },
+            };
+            // Opening a file shows it; go back to the file the rename started in.
+            self.layout.focused = focused;
+            self.set_active(active);
+            self.selected = selected.clone();
+            if self.apply_lsp_edits(i, &list, enc, ctx) {
+                files += 1;
+                edits += list.len();
+            }
+        }
+        let others = self.docs.iter().enumerate().filter(|(k, d)| Some(*k) != active && d.dirty()).count();
+        self.notify(if files <= 1 {
+            format!("Renamed to {name} ({edits} {})", if edits == 1 { "place" } else { "places" })
+        } else if others > 0 {
+            format!("Renamed to {name} in {files} files. The other files aren't saved yet")
+        } else {
+            format!("Renamed to {name} in {files} files")
+        });
     }
 
     fn next_problem(&mut self, ctx: &egui::Context) {
@@ -3540,6 +4533,7 @@ impl App {
                 ("Run a command", Cmd::Palette),
                 ("Search everywhere", Cmd::FindInFiles),
                 ("Open a folder", Cmd::OpenFolder),
+                ("Connect to SSH host", Cmd::ConnectSsh),
                 ("New scratch file", Cmd::NewFile),
                 ("Change the colors", Cmd::PickTheme),
             ];
@@ -3605,7 +4599,9 @@ impl App {
                         self.pending_cmds.push(Cmd::TabSize);
                     }
                     chip(ui, if crlf { "CRLF".into() } else { "LF".into() }, None, "Line endings");
-                    if chip(ui, format!("{}:{}", cur.0, cur.1), None, "Go to line") {
+                    let n = load_cursors(ui.ctx(), self.view_id(gid, i), &self.docs[i].text).len();
+                    let pos = if n > 1 { format!("{}:{}  ·  {n} cursors", cur.0, cur.1) } else { format!("{}:{}", cur.0, cur.1) };
+                    if chip(ui, pos, None, "Go to line (Esc leaves only the main cursor)") {
                         self.layout.focused = gid;
                         self.pending_cmds.push(Cmd::GotoLine);
                     }
@@ -3663,7 +4659,7 @@ impl App {
                     });
                 }
                 Modal::ConfirmDelete(p) => {
-                    ui.label(format!("Delete \"{}\"{}? This cannot be undone.", p.file_name().unwrap_or_default().to_string_lossy(), if p.is_dir() { " and everything in it" } else { "" }));
+                    ui.label(format!("Delete \"{}\"{}? This cannot be undone.", p.file_name().unwrap_or_default().to_string_lossy(), if rfs::is_dir(p) { " and everything in it" } else { "" }));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Delete").clicked() { done = Some(true) }
@@ -3702,6 +4698,14 @@ impl App {
                     ui.label(msg.as_str());
                     if ui.button("OK").clicked() { done = Some(false) }
                 }
+                Modal::ConfirmUninstall(_, name) => {
+                    ui.label(format!("Uninstall {name}? Its folder will be deleted."));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Uninstall").clicked() { done = Some(true) }
+                        if ui.button("Cancel").clicked() { done = Some(false) }
+                    });
+                }
             }
         });
         if resp.should_close() && done.is_none() {
@@ -3726,19 +4730,41 @@ impl App {
                 if value.is_empty() {
                     return;
                 }
+                match &kind {
+                    InputKind::ExtensionGit => {
+                        self.ext_install = Some(ext::install_from_git(value, ctx.clone()));
+                        self.settings.show_sidebar = true;
+                        self.side = SideView::Extensions;
+                        self.notify("Installing extension…");
+                        return;
+                    }
+                    InputKind::NewExtension => {
+                        match ext::scaffold(&value) {
+                            Ok(manifest) => {
+                                self.reload_extensions();
+                                self.open_file(&manifest);
+                                self.notify("Extension created. Edit it, then run Extensions: Reload");
+                            }
+                            Err(e) => self.modal = Some(Modal::Message(e)),
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
                 let res = match &kind {
+                    InputKind::ExtensionGit | InputKind::NewExtension => return,
                     InputKind::NewFile(dir) => {
                         let p = dir.join(&value);
-                        if p.exists() { Err(std::io::Error::other("A file with that name already exists")) } else {
-                            p.parent().map(std::fs::create_dir_all).transpose().and_then(|_| std::fs::write(&p, "")).map(|_| Some(p))
+                        if rfs::exists(&p) { Err(std::io::Error::other("A file with that name already exists")) } else {
+                            p.parent().map(rfs::create_dir_all).transpose().and_then(|_| rfs::write(&p, "")).map(|_| Some(p))
                         }
                     }
-                    InputKind::NewFolder(dir) => std::fs::create_dir_all(dir.join(&value)).map(|_| None),
+                    InputKind::NewFolder(dir) => rfs::create_dir_all(&dir.join(&value)).map(|_| None),
                     InputKind::BreakpointCondition(..) | InputKind::Logpoint(..) => Ok(None),
                     InputKind::Rename(p) => {
                         let to = p.with_file_name(&value);
-                        if to.exists() { Err(std::io::Error::other("That name is already taken")) } else {
-                            std::fs::rename(p, &to).map(|_| {
+                        if rfs::exists(&to) { Err(std::io::Error::other("That name is already taken")) } else {
+                            rfs::rename(p, &to).map(|_| {
                                 for d in &mut self.docs {
                                     if let Some(dp) = &d.path {
                                         if let Ok(rest) = dp.strip_prefix(p) {
@@ -3769,7 +4795,7 @@ impl App {
                 }
             }
             Modal::ConfirmDelete(p) => {
-                let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                let r = if rfs::is_dir(&p) { rfs::remove_dir_all(&p) } else { rfs::remove_file(&p) };
                 match r {
                     Ok(()) => {
                         let idxs: Vec<usize> = self.docs.iter().enumerate().filter(|(_, d)| d.path.as_ref().map(|dp| dp.starts_with(&p)).unwrap_or(false)).map(|(i, _)| i).collect();
@@ -3787,14 +4813,14 @@ impl App {
                 if let Some(root) = self.git.root.clone() {
                     let rel = p.strip_prefix(&root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
                     let untracked = self.git.status.as_ref().and_then(|s| s.changes.iter().find(|c| c.path == p)).map(|c| c.unstaged == Some(Kind::Untracked)).unwrap_or(false);
-                    let r = if untracked { std::fs::remove_file(&p).map(|_| String::new()).map_err(|e| e.to_string()) } else { git::git(&root, &["checkout", "--", &rel]) };
+                    let r = if untracked { rfs::remove_file(&p).map(|_| String::new()).map_err(|e| e.to_string()) } else { git::git(&root, &["checkout", "--", &rel]) };
                     match r {
                         Ok(_) => {
                             // Reload the open buffer from disk
                             if let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&p)) {
                                 if untracked {
                                     self.close_doc(i, true);
-                                } else if let Ok(t) = std::fs::read_to_string(&p) {
+                                } else if let Ok(t) = rfs::read_to_string(&p) {
                                     self.docs[i].saved = Saved::of(&t);
                                     self.docs[i].text = t;
                                 }
@@ -3825,6 +4851,13 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Modal::Message(_) => {}
+            Modal::ConfirmUninstall(dir, name) => match ext::uninstall(&dir) {
+                Ok(()) => {
+                    self.reload_extensions();
+                    self.notify(format!("Uninstalled {name}"));
+                }
+                Err(e) => self.modal = Some(Modal::Message(format!("Couldn't uninstall: {e}"))),
+            },
         }
     }
 
@@ -4023,6 +5056,246 @@ fn is_dark(t: &syntect::highlighting::Theme) -> bool {
     t.settings.background.map(|c| (0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32) < 128.0).unwrap_or(true)
 }
 
+/// Extra cursors of one editor view, kept in egui memory next to its TextEdit state.
+/// `text_len` guards against edits made elsewhere (another pane, undo, a command):
+/// when the text changed under them, the extra cursors are dropped.
+#[derive(Clone, Default)]
+struct MultiState {
+    cursors: Cursors,
+    text_len: usize,
+}
+
+fn multi_id(view: Id) -> Id {
+    view.with("multi-cursor")
+}
+
+/// The primary selection of a TextEdit as (anchor, head).
+fn primary_sel(ctx: &egui::Context, view: Id) -> Sel {
+    egui::text_edit::TextEditState::load(ctx, view)
+        .and_then(|s| s.cursor.char_range())
+        .map(|r| Sel::new(r.secondary.index.0, r.primary.index.0))
+        .unwrap_or_default()
+}
+
+/// Whether a view has more than one cursor right now.
+fn has_extra_cursors(ctx: &egui::Context, view: Id, text: &str) -> bool {
+    ctx.data(|m| m.get_temp::<MultiState>(multi_id(view))).is_some_and(|ms| ms.text_len == text.len() && ms.cursors.len() > 1)
+}
+
+/// All cursors of a view: the stored extra ones plus the TextEdit's own (primary) cursor.
+fn load_cursors(ctx: &egui::Context, view: Id, text: &str) -> Cursors {
+    let primary = primary_sel(ctx, view);
+    match ctx.data(|m| m.get_temp::<MultiState>(multi_id(view))) {
+        Some(ms) if ms.text_len == text.len() && ms.cursors.len() > 1 => {
+            let mut c = ms.cursors;
+            *c.sels.last_mut().unwrap() = primary;
+            c.clamp(text.chars().count());
+            c
+        }
+        _ => Cursors::one(primary),
+    }
+}
+
+/// Remember a view's cursors; with `set_primary` also move the TextEdit's own cursor.
+fn store_cursors(ctx: &egui::Context, view: Id, text: &str, cursors: Cursors, set_primary: bool) {
+    if set_primary {
+        let p = cursors.primary();
+        let mut st = egui::text_edit::TextEditState::load(ctx, view).unwrap_or_default();
+        st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(p.anchor), CCursor::new(p.head))));
+        st.store(ctx, view);
+    }
+    if cursors.len() > 1 {
+        ctx.data_mut(|m| m.insert_temp(multi_id(view), MultiState { cursors, text_len: text.len() }));
+    } else {
+        clear_cursors(ctx, view);
+    }
+}
+
+fn clear_cursors(ctx: &egui::Context, view: Id) {
+    ctx.data_mut(|m| m.remove_temp::<MultiState>(multi_id(view)));
+}
+
+/// Keyboard input for a view with several cursors. Typing, deleting, caret movement and
+/// the clipboard are taken out of egui's queue (so the TextEdit never sees them) and
+/// applied at every cursor. Returns true when the text changed.
+fn multi_cursor_keys(ctx: &egui::Context, view: Id, text: &mut String, unit: &str) -> bool {
+    use egui::Event;
+    use multi_cursor::{Motion, Reach};
+    let mac = cfg!(target_os = "macos");
+    let mut cur = load_cursors(ctx, view, text);
+    if cur.len() < 2 {
+        return false;
+    }
+    let events = ctx.input_mut(|i| {
+        let mut taken = Vec::new();
+        i.events.retain(|e| {
+            let take = match e {
+                Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
+                Event::Key { key, pressed: true, modifiers, .. } => match key {
+                    Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End => true,
+                    Key::Backspace | Key::Delete | Key::Enter | Key::Tab | Key::Escape => !modifiers.ctrl || !mac,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if take {
+                taken.push(e.clone());
+            }
+            !take
+        });
+        taken
+    });
+    let mut changed = false;
+    for e in events {
+        let edit: Option<(String, Cursors)> = match e {
+            Event::Text(t) if t != "
+" && t != "
+" => Some(multi_cursor::insert(text, &cur, &t)),
+            Event::Paste(t) => Some(multi_cursor::paste(text, &cur, &t)),
+            Event::Copy => {
+                ctx.copy_text(multi_cursor::copy(text, &cur));
+                None
+            }
+            Event::Cut => {
+                let (t, c, clip) = multi_cursor::cut(text, &cur);
+                ctx.copy_text(clip);
+                Some((t, c))
+            }
+            Event::Key { key, modifiers: m, .. } => {
+                // Word steps use Alt on macOS and Ctrl elsewhere; Cmd on macOS goes to line/document edges.
+                let word = if mac { m.alt } else { m.ctrl };
+                let edge = mac && m.mac_cmd;
+                match key {
+                    Key::Escape => {
+                        // Back to the primary cursor alone.
+                        cur = Cursors::one(cur.primary());
+                        ctx.memory_mut(|mem| mem.request_focus(view));
+                        None
+                    }
+                    Key::Enter => Some(multi_cursor::newline(text, &cur, unit)),
+                    Key::Tab if m.shift => Some(multi_cursor::outdent(text, &cur, unit)),
+                    Key::Tab => Some(multi_cursor::indent(text, &cur, unit)),
+                    Key::Backspace | Key::Delete => {
+                        let reach = if edge { Reach::Line } else if word { Reach::Word } else { Reach::Char };
+                        Some(multi_cursor::delete(text, &cur, key == Key::Delete, reach))
+                    }
+                    _ => {
+                        let motion = match key {
+                            Key::ArrowLeft if edge => Motion::Home,
+                            Key::ArrowRight if edge => Motion::End,
+                            Key::ArrowUp if edge => Motion::DocStart,
+                            Key::ArrowDown if edge => Motion::DocEnd,
+                            Key::ArrowLeft if word => Motion::WordLeft,
+                            Key::ArrowRight if word => Motion::WordRight,
+                            Key::ArrowLeft => Motion::Left,
+                            Key::ArrowRight => Motion::Right,
+                            Key::ArrowUp => Motion::Up,
+                            Key::ArrowDown => Motion::Down,
+                            Key::Home if m.command => Motion::DocStart,
+                            Key::End if m.command => Motion::DocEnd,
+                            Key::Home => Motion::Home,
+                            _ => Motion::End,
+                        };
+                        cur = multi_cursor::move_all(text, &cur, motion, m.shift);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some((t, c)) = edit {
+            if t != *text {
+                *text = t;
+                changed = true;
+            }
+            cur = c;
+        }
+    }
+    store_cursors(ctx, view, text, cur, true);
+    changed
+}
+
+/// Shift+Alt+drag: one selection per line between `a` and `b` (galley coordinates), spanning
+/// the same horizontal stretch on every line. Lines too short to reach it are skipped.
+fn column_cursors(galley: &egui::Galley, text: &str, a: Vec2, b: Vec2) -> Cursors {
+    let chars: Vec<char> = text.chars().collect();
+    let lines = multi_cursor::Lines::new(&chars);
+    let la = lines.line_of(galley.cursor_from_pos(a).index.0.min(chars.len()));
+    let lb = lines.line_of(galley.cursor_from_pos(b).index.0.min(chars.len()));
+    let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+    // The line under the pointer comes last, so it is the primary cursor.
+    let order: Vec<usize> = if la <= lb { (la..=lb).collect() } else { (lb..=la).rev().collect() };
+    let mut sels = Vec::new();
+    for l in order {
+        let (ls, le) = (lines.start(l), lines.end(l));
+        let r = galley.pos_from_cursor(CCursor::new(ls));
+        if r.height() < 1.0 {
+            continue; // folded away
+        }
+        let end_x = galley.pos_from_cursor(CCursor::new(le)).left();
+        if x1 - x0 > 1.0 && end_x < x0 - 1.0 {
+            continue;
+        }
+        let y = r.center().y;
+        let pick = |x: f32| galley.cursor_from_pos(Vec2::new(x, y)).index.0.clamp(ls, le);
+        sels.push(Sel::new(pick(a.x), pick(b.x)));
+    }
+    if sels.is_empty() {
+        return Cursors::one(Sel::caret(galley.cursor_from_pos(b).index.0.min(chars.len())));
+    }
+    Cursors::new(sels)
+}
+
+/// Draw the cursors egui's TextEdit doesn't know about: selections go into `slot` (behind
+/// the text), carets on top. The primary cursor is drawn by the TextEdit itself, unless
+/// `with_primary` (the TextEdit is not interactive during a column drag).
+fn paint_cursors(ui: &Ui, slot: egui::layers::ShapeIdx, galley: &egui::Galley, gpos: egui::Pos2, text: &str, cur: &Cursors, with_primary: bool) {
+    let clip = ui.clip_rect();
+    let fill = ui.visuals().selection.bg_fill;
+    let stroke = ui.visuals().text_cursor.stroke;
+    let n = cur.len();
+    let mut shapes = Vec::new();
+    let mut lines = None;
+    let pos = |c: usize| galley.pos_from_cursor(CCursor::new(c)).translate(gpos.to_vec2());
+    let visible = |r: egui::Rect| r.height() >= 1.0 && r.bottom() >= clip.top() && r.top() <= clip.bottom();
+    for (k, s) in cur.sels.iter().enumerate() {
+        if k + 1 == n && !with_primary {
+            continue;
+        }
+        let (a, b) = (pos(s.start()), pos(s.end()));
+        if b.bottom() < clip.top() || a.top() > clip.bottom() {
+            continue;
+        }
+        if !s.is_empty() {
+            let lines = lines.get_or_insert_with(|| {
+                let chars: Vec<char> = text.chars().collect();
+                multi_cursor::Lines::new(&chars)
+            });
+            let (l0, l1) = (lines.line_of(s.start()), lines.line_of(s.end()));
+            for l in l0..=l1 {
+                let (x, y) = (pos(s.start().max(lines.start(l))), pos(s.end().min(lines.end(l))));
+                if !visible(x) {
+                    continue;
+                }
+                // A selected line break shows as a little extra width.
+                let tail = if l < l1 { x.height() * 0.3 } else { 0.0 };
+                if (x.top() - y.top()).abs() < 1.0 {
+                    shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(x.min, egui::pos2(y.left() + tail, x.bottom())), 0.0, fill));
+                } else {
+                    // A wrapped line: first and last row of it.
+                    shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(x.min, egui::pos2(gpos.x + galley.rect.right(), x.bottom())), 0.0, fill));
+                    shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(gpos.x, y.top()), egui::pos2(y.left() + tail, y.bottom())), 0.0, fill));
+                }
+            }
+        }
+        let h = pos(s.head);
+        if visible(h) {
+            ui.painter().line_segment([egui::pos2(h.left(), h.top()), egui::pos2(h.left(), h.bottom())], stroke);
+        }
+    }
+    ui.painter().set(slot, egui::Shape::Vec(shapes));
+}
+
 /// Read the selection of a TextEdit from egui memory.
 struct TextEditStateExt;
 impl TextEditStateExt {
@@ -4069,17 +5342,25 @@ impl eframe::App for App {
 
         self.handle_shortcuts(&ctx);
         self.poll_git(&ctx);
+        self.poll_extensions(&ctx);
         for ev in self.lsp.poll() {
-            self.on_lsp(ev);
+            self.on_lsp(ev, &ctx);
         }
         for ev in self.debug.poll() {
             self.on_debug(ev, &ctx);
         }
+        self.check_format_timeout(&ctx);
 
         // Claude Code: follow the open folder, apply what the background process reported.
-        self.claude.set_folder(self.ws.as_ref().map(|w| w.root.clone()));
+        // (Claude Code runs locally, so it can't work in a remote folder.)
+        self.claude.set_folder(self.ws.as_ref().filter(|w| !w.is_remote()).map(|w| w.root.clone()));
         let claude_actions = self.claude.poll();
         self.claude_actions(claude_actions);
+        self.devices.open = self.settings.show_devices;
+        // Simulators build and run locally, so a remote folder doesn't count as a project here.
+        let root = self.ws.as_ref().filter(|w| !w.is_remote()).map(|w| w.root.clone());
+        let dev_actions = self.devices.poll(&ctx, root.as_deref());
+        self.device_actions(dev_actions);
 
         let title = match self.active() {
             Some(i) => format!("{}{} — {} — Polyglot", if self.docs[i].dirty() { "● " } else { "" }, self.docs[i].title, self.ws.as_ref().map(|w| w.name()).unwrap_or_default()),
@@ -4103,6 +5384,14 @@ impl eframe::App for App {
                 ui.label(RichText::new("polyglot").size(15.0).family(egui::FontFamily::Name("bold".into())));
                 if let Some(ws) = &self.ws {
                     ui.label(RichText::new("/").weak());
+                    if let Some(host) = remote::host_of(&ws.root) {
+                        let r = ui.add(egui::Label::new(RichText::new(format!("ssh: {host}")).size(12.0).color(accent)).sense(Sense::click()))
+                            .on_hover_text("Remote folder over SSH (click to connect somewhere else)");
+                        if r.clicked() {
+                            self.pending_cmds.push(Cmd::ConnectSsh);
+                        }
+                        ui.label(RichText::new("/").weak());
+                    }
                     let r = ui.add(egui::Label::new(RichText::new(ws.name()).size(13.0)).sense(Sense::click())).on_hover_text(ws.root.display().to_string());
                     if r.clicked() {
                         self.pending_cmds.push(Cmd::OpenFolder);
@@ -4157,12 +5446,14 @@ impl eframe::App for App {
                         item(ui, "New File", Cmd::NewFile);
                         item(ui, "Open File…", Cmd::OpenFile);
                         item(ui, "Open Folder…", Cmd::OpenFolder);
+                        item(ui, "Connect to SSH Host…", Cmd::ConnectSsh);
                         item(ui, "Save", Cmd::Save);
                         item(ui, "Save As…", Cmd::SaveAs);
                         item(ui, "Save All", Cmd::SaveAll);
                         ui.separator();
                         item(ui, "Find", Cmd::Find);
                         item(ui, "Go to Line…", Cmd::GotoLine);
+                        item(ui, "Go to Symbol…", Cmd::GotoSymbol);
                         item(ui, "Toggle Comment", Cmd::ToggleComment);
                         ui.separator();
                         item(ui, "Terminal", Cmd::ToggleTerminal);
@@ -4170,6 +5461,7 @@ impl eframe::App for App {
                         item(ui, "Start Debugging", Cmd::DebugStart);
                         item(ui, "Toggle Breakpoint", Cmd::ToggleBreakpoint);
                         item(ui, "Debug Console", Cmd::ToggleDebugConsole);
+                        item(ui, "Simulators", Cmd::ToggleDevices);
                         item(ui, "Git: Commit", Cmd::GitCommit);
                         item(ui, "Git: Pull", Cmd::GitPull);
                         item(ui, "Git: Push", Cmd::GitPush);
@@ -4177,6 +5469,8 @@ impl eframe::App for App {
                         item(ui, "Language Mode…", Cmd::PickLanguage);
                         item(ui, "Word Wrap", Cmd::ToggleWrap);
                         item(ui, "Minimap", Cmd::ToggleMinimap);
+                        item(ui, "Breadcrumbs", Cmd::ToggleBreadcrumbs);
+                        item(ui, "Outline", Cmd::ShowOutline);
                         item(ui, "Auto Save", Cmd::ToggleAutoSave);
                         item(ui, "Zoom In", Cmd::ZoomIn);
                         item(ui, "Zoom Out", Cmd::ZoomOut);
@@ -4191,6 +5485,14 @@ impl eframe::App for App {
                     let busy = self.forge.busy();
                     if icons::button(ui, Icon::Sparkle, 30.0, self.forge.open || busy, if busy { "Building a feature…" } else { "Build a feature" }).clicked() {
                         self.pending_cmds.push(Cmd::BuildFeature);
+                    }
+                    let kb = ui.ctx().format_shortcut(&KeyboardShortcut::new(CMD_SHIFT, Key::D));
+                    let r = icons::button(ui, Icon::Phone, 30.0, self.settings.show_devices, &format!("iOS / Android simulators ({kb})"));
+                    if self.devices.busy() && !self.settings.show_devices {
+                        ui.painter().circle_filled(r.rect.right_top() + Vec2::new(-7.0, 7.0), 3.5, accent);
+                    }
+                    if r.clicked() {
+                        self.pending_cmds.push(Cmd::ToggleDevices);
                     }
                     let r = icons::button(ui, Icon::Claude, 30.0, self.settings.show_claude, "Claude Code");
                     if self.claude.busy() && !self.settings.show_claude {
@@ -4241,12 +5543,16 @@ impl eframe::App for App {
                         // Segmented switch
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let w = ((ui.available_width() - 12.0) / 4.0).floor();
+                            // Four labelled segments and square ones for Debug and Extensions.
+                            let ext_w = 28.0;
+                            let w = ((ui.available_width() - 20.0 - 2.0 * ext_w) / 4.0).floor();
                             let n = self.git.status.as_ref().map(|s| s.changes.len()).unwrap_or(0);
                             let git_label = if n > 0 { format!("Git · {n}") } else { "Git".to_string() };
-                            let debug_label = if self.debug.active() { "Debug ●".to_string() } else { "Debug".to_string() };
-                            for (label, view) in [("Files".to_string(), SideView::Explorer), ("Search".to_string(), SideView::Search), (git_label, SideView::Git), (debug_label, SideView::Debug)] {
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+                            for (label, view) in [("Files".to_string(), SideView::Explorer), ("Search".to_string(), SideView::Search), (git_label, SideView::Git), ("Outline".to_string(), SideView::Outline), (String::new(), SideView::Debug), (String::new(), SideView::Extensions)] {
+                                let is_ext = view == SideView::Extensions;
+                                let is_debug = view == SideView::Debug;
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(if is_ext || is_debug { ext_w } else { w }, 26.0), Sense::click());
+                                let resp = if is_ext { resp.on_hover_text("Extensions") } else if is_debug { resp.on_hover_text("Run and Debug") } else { resp };
                                 let on = self.side == view;
                                 if on {
                                     ui.painter().rect_filled(rect, 8.0, accent.gamma_multiply(0.18));
@@ -4254,7 +5560,19 @@ impl eframe::App for App {
                                     ui.painter().rect_filled(rect, 8.0, ui.visuals().widgets.hovered.weak_bg_fill);
                                 }
                                 let fg = if on { ui.visuals().strong_text_color() } else { ui.visuals().text_color().gamma_multiply(0.6) };
-                                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(12.5), fg);
+                                if is_debug {
+                                    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0)), Icon::Bug, fg);
+                                    if self.debug.active() {
+                                        ui.painter().circle_filled(rect.right_top() + Vec2::new(-6.0, 6.0), 3.0, Color32::from_rgb(246, 190, 72));
+                                    }
+                                } else if is_ext {
+                                    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0)), Icon::Blocks, fg);
+                                    if self.ext.problem_count() + self.hl.problems.len() > 0 {
+                                        ui.painter().circle_filled(rect.right_top() + Vec2::new(-6.0, 6.0), 3.0, severity_color(2));
+                                    }
+                                } else {
+                                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(12.5), fg);
+                                }
                                 if resp.clicked() {
                                     self.side = view;
                                     if view == SideView::Search { self.search.focus = true; }
@@ -4267,6 +5585,8 @@ impl eframe::App for App {
                             SideView::Search => self.search_ui(ui),
                             SideView::Git => self.git_ui(ui, accent),
                             SideView::Debug => self.debug_side_ui(ui, accent),
+                            SideView::Extensions => self.extensions_ui(ui, accent),
+                            SideView::Outline => self.outline_ui(ui, accent),
                         }
                     });
                 });
@@ -4298,6 +5618,20 @@ impl eframe::App for App {
                         self.debug_console_ui(ui, accent);
                     });
                 });
+        }
+        // ---- iOS / Android simulators: a floating card on the right
+        if self.settings.show_devices {
+            let mut actions = vec![];
+            egui::Panel::right("devices").default_size(380.0).size_range(300.0..=900.0).resizable(true).show_separator_line(false)
+                .frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 4, right: 10, top: 4, bottom: 10 }))
+                .show(ui, |ui| {
+                    egui::Frame::new().fill(card).corner_radius(14.0).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        ui.set_max_width(ui.available_width());
+                        actions = self.devices.ui(ui, accent);
+                    });
+                });
+            self.device_actions(actions);
         }
         // ---- Terminal: a floating card under the editor
         if self.term.open {
@@ -4362,6 +5696,16 @@ impl eframe::App for App {
         }
         self.forge_ui(&ctx, accent);
         self.modal_ui(&ctx);
+        if let Some(dlg) = &mut self.connect {
+            match dlg.ui(&ctx, accent, &self.settings.recent_remotes) {
+                remote_ui::Outcome::Open => {}
+                remote_ui::Outcome::Closed => self.connect = None,
+                remote_ui::Outcome::Connected(root) => {
+                    self.connect = None;
+                    self.open_folder(root);
+                }
+            }
+        }
 
         // Toast
         if let Some((msg, t0)) = &mut self.toast {
@@ -4375,7 +5719,12 @@ impl eframe::App for App {
                 let msg = msg.clone();
                 let screen = ctx.content_rect();
                 egui::Area::new(Id::new("toast")).order(egui::Order::Foreground).anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -36.0)).show(&ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(msg));
+                    // An anchored area starts out narrow: give longer messages room before wrapping.
+                    let w = ui.painter().layout_no_wrap(msg.clone(), egui::TextStyle::Body.resolve(ui.style()), Color32::WHITE).size().x;
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width(w.min(460.0));
+                        ui.label(msg)
+                    });
                 });
                 let _ = screen;
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));

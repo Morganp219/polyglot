@@ -60,6 +60,11 @@ pub struct Status {
 }
 
 pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    // A folder on another machine: run the server's git there, over SSH.
+    if let Some((host, dir)) = crate::remote::split(root) {
+        let out = crate::remote::run(&host, r#"cd -- "$1" || exit 1; shift; GIT_TERMINAL_PROMPT=0 exec git "$@""#, &[&[dir.as_str()], args].concat(), None)?;
+        return Ok(String::from_utf8_lossy(&out).into_owned());
+    }
     let out = Command::new("git")
         .args(args)
         .current_dir(root)
@@ -76,7 +81,13 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 
 /// The repository root containing `dir`, if any.
 pub fn discover(dir: &Path) -> Option<PathBuf> {
-    git(dir, &["rev-parse", "--show-toplevel"]).ok().map(|s| PathBuf::from(s.trim())).map(|p| p.canonicalize().unwrap_or(p))
+    let top = git(dir, &["rev-parse", "--show-toplevel"]).ok()?;
+    let top = top.trim();
+    if let Some(host) = crate::remote::host_of(dir) {
+        return Some(crate::remote::make(&host, top));
+    }
+    let p = PathBuf::from(top);
+    Some(p.canonicalize().unwrap_or(p))
 }
 
 fn rank(k: Kind) -> u8 {

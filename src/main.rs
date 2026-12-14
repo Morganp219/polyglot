@@ -5,22 +5,29 @@
 //!   polyglot .              open the current folder
 //!   polyglot path/to/dir    open a folder
 //!   polyglot file.py        open a file (created if it doesn't exist yet)
+//!   polyglot ssh://me@box/~/project   open a folder on another machine over SSH
 //!   polyglot -w …           stay attached to the terminal until the window closes
 
 mod app;
 mod claude_cli;
 mod claude;
+mod devices;
 mod edit_ops;
+mod extensions;
 mod forge;
 mod git;
 mod highlight;
 mod syntax_tree;
+mod outline;
 mod icons;
 mod split;
 mod minimap;
+mod multi_cursor;
 mod terminal;
 mod lsp;
 mod debugger;
+mod remote;
+mod remote_ui;
 mod workspace;
 
 use std::path::PathBuf;
@@ -37,7 +44,7 @@ fn parse_args() -> Result<(Start, bool), String> {
         match a.as_str() {
             "-w" | "--wait" => wait = true,
             "-h" | "--help" => {
-                println!("Usage: polyglot [-w] [folder | file]\n  polyglot .          open the current folder\n  polyglot notes.md   open (or create) a file");
+                println!("Usage: polyglot [-w] [folder | file | ssh://[user@]host[:port]/path]\n  polyglot .                  open the current folder\n  polyglot notes.md           open (or create) a file\n  polyglot ssh://box/~/app    open a folder on another machine over SSH");
                 std::process::exit(0);
             }
             "-V" | "--version" => {
@@ -49,6 +56,10 @@ fn parse_args() -> Result<(Start, bool), String> {
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let Some(t) = target else { return Ok((Start { folder: None, file: None }, wait)) };
+    if t.starts_with(remote::SCHEME) {
+        // Connected (and `~` resolved) once the window is up.
+        return Ok((Start { folder: Some(PathBuf::from(t)), file: None }, wait));
+    }
     let wants_dir = t.ends_with('/') || t.ends_with(std::path::MAIN_SEPARATOR);
     let path = cwd.join(&t);
     if path.is_dir() {
@@ -72,6 +83,16 @@ fn parse_args() -> Result<(Start, bool), String> {
 }
 
 fn main() -> eframe::Result {
+    // `ssh` runs Polyglot as its SSH_ASKPASS helper to get the password typed in the connect dialog.
+    if std::env::var_os(remote::ASKPASS_ENV).is_some() {
+        let prompt = std::env::args().nth(1).unwrap_or_default().to_lowercase();
+        // Only answer password and passphrase prompts, never yes/no questions.
+        if prompt.contains("password") || prompt.contains("passphrase") || prompt.contains("pin") {
+            println!("{}", std::env::var(remote::PASSWORD_ENV).unwrap_or_default());
+            std::process::exit(0);
+        }
+        std::process::exit(1);
+    }
     let (start, wait) = match parse_args() {
         Ok(v) => v,
         Err(e) => {
