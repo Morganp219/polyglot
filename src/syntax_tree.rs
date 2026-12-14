@@ -14,6 +14,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use tree_sitter::{Language, Node, Parser, Tree};
 
 use crate::edit_ops::{byte_to_char, char_to_byte};
+use crate::outline::{self, Symbol};
 
 /// Files bigger than this are folded by indentation only.
 const MAX_PARSE_BYTES: usize = 4_000_000;
@@ -152,14 +153,27 @@ pub struct FoldRange {
 }
 
 /// Fold ranges from the syntax tree when there is a grammar, else by indentation.
+#[allow(dead_code)]
 pub fn fold_ranges(lang: Option<Lang>, text: &str, tab_size: usize) -> Vec<FoldRange> {
-    if let Some(tree) = lang.and_then(|l| parse(l, text)) {
-        let r = tree_fold_ranges(&tree, text);
+    fold_ranges_in(lang, lang.and_then(|l| parse(l, text)).as_ref(), text, tab_size)
+}
+
+fn fold_ranges_in(lang: Option<Lang>, tree: Option<&Tree>, text: &str, tab_size: usize) -> Vec<FoldRange> {
+    if let (Some(_), Some(tree)) = (lang, tree) {
+        let r = tree_fold_ranges(tree, text);
         if !r.is_empty() || text.lines().count() < 3 {
             return r;
         }
     }
     indent_fold_ranges(text, tab_size)
+}
+
+/// Fold ranges and outline symbols from one parse.
+fn structure(job: &FoldJob) -> (Vec<FoldRange>, Vec<Symbol>) {
+    let tree = job.lang.and_then(|l| parse(l, &job.text));
+    let ranges = fold_ranges_in(job.lang, tree.as_ref(), &job.text, job.tab_size);
+    let symbols = outline::symbols(job.lang, tree.as_ref(), &job.text, job.path.as_deref(), &job.syntax);
+    (ranges, symbols)
 }
 
 fn is_blockish(kind: &str) -> bool {
@@ -332,11 +346,15 @@ pub struct FoldJob {
     pub lang: Option<Lang>,
     pub text: String,
     pub tab_size: usize,
+    /// For outline symbols of files without a grammar (Markdown headings).
+    pub path: Option<std::path::PathBuf>,
+    pub syntax: String,
 }
 pub struct FoldResult {
     pub doc: u64,
     pub key: u64,
     pub ranges: Vec<FoldRange>,
+    pub symbols: Vec<Symbol>,
 }
 
 /// Computes fold ranges off the UI thread. The thread starts on first use.
@@ -359,13 +377,13 @@ impl FoldWorker {
                         // Only the newest job per document matters.
                         while let Ok(next) = jrx.try_recv() {
                             if next.doc != job.doc {
-                                let ranges = fold_ranges(job.lang, &job.text, job.tab_size);
-                                let _ = rtx.send(FoldResult { doc: job.doc, key: job.key, ranges });
+                                let (ranges, symbols) = structure(&job);
+                                let _ = rtx.send(FoldResult { doc: job.doc, key: job.key, ranges, symbols });
                             }
                             job = next;
                         }
-                        let ranges = fold_ranges(job.lang, &job.text, job.tab_size);
-                        if rtx.send(FoldResult { doc: job.doc, key: job.key, ranges }).is_err() {
+                        let (ranges, symbols) = structure(&job);
+                        if rtx.send(FoldResult { doc: job.doc, key: job.key, ranges, symbols }).is_err() {
                             break;
                         }
                         ctx.request_repaint();
