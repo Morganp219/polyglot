@@ -36,6 +36,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/minimap.rs` — minimap beside the editor (draws only visible lines; line tops come from the editor's own layout)
 - `src/remote.rs` + `src/remote_ui.rs` — remote folders over SSH: paths look like `ssh://host/abs/path`; `remote::fs` picks local or remote by path (use it instead of `std::fs` for anything that may be in the workspace). Runs the user's `ssh` with one shared connection per host; git and the terminal run on the server; LSP and Claude Code stay local-only. `cargo test --release -- --ignored remote` tests against `ssh localhost`
 - `src/lsp.rs` — language server client (servers start lazily per language and project root; `cargo test --release -- --ignored` runs it against installed servers)
+- `src/devices.rs` — iOS / Android simulators panel: lists and boots simulators (`xcrun simctl`) and emulators (Android SDK `emulator` + `adb`), polls the device screen into a texture, forwards taps/swipes/typing on Android via `adb shell input`, and builds + runs the open project (Xcode, Gradle, Flutter, React Native, Expo, Capacitor) as a `/bin/sh` script in its own process group. Test without Xcode or an SDK by putting fake `xcrun`/`adb`/`emulator` scripts on PATH / `ANDROID_HOME`
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 
 ## Build, test, run
