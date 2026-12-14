@@ -23,6 +23,7 @@ use crate::outline::{self, Symbol};
 use crate::terminal::{PanelAction, Terminal};
 use crate::git::{self, Kind, LineMark};
 use crate::lsp::{self, Lsp};
+use crate::debugger::{self, Debugger};
 use crate::remote::{self, fs as rfs};
 use crate::remote_ui;
 use crate::live_server::{self, LiveServer};
@@ -30,6 +31,9 @@ use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspac
 
 #[path = "forge_ui.rs"]
 mod forge_ui;
+#[path = "debug_ui.rs"]
+mod debug_ui;
+use debug_ui::DebugUi;
 use forge_ui::ForgeWindow;
 #[path = "settings_ui.rs"]
 mod settings_ui;
@@ -63,6 +67,10 @@ pub struct Settings {
     pub minimap: bool,
     /// Language servers for completions, go to definition, hover and diagnostics.
     pub lsp: bool,
+    /// Breakpoints, per file.
+    pub breakpoints: Vec<(PathBuf, Vec<debugger::Breakpoint>)>,
+    /// Debug configuration picked in the Debug view (a launch.json name, or "Debug current file").
+    pub debug_config: Option<String>,
     /// Vim keys in the editor (normal, insert and visual modes, `:` commands).
     pub vim_mode: bool,
     /// Line numbers counted from the cursor line (handy with Vim counts like `5j`).
@@ -97,6 +105,8 @@ impl Default for Settings {
             claude_path: None,
             minimap: true,
             lsp: true,
+            breakpoints: vec![],
+            debug_config: None,
             vim_mode: false,
             relative_line_numbers: false,
             keybindings: Default::default(),
@@ -239,6 +249,8 @@ enum Cmd {
     ToggleDevices, DevicesStop,
     SplitRight, SplitDown, JoinGroups, FocusNextGroup, FocusGroup1, FocusGroup2, FocusGroup3, MoveToNextGroup, MoveToPrevGroup,
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
+    DebugStart, DebugStop, DebugRestart, DebugPause, DebugStepOver, DebugStepInto, DebugStepOut,
+    ToggleBreakpoint, ShowDebug, ToggleDebugConsole, DebugSelect, DebugAdapters, DebugOpenLaunch, RemoveAllBreakpoints,
     OpenSettings, OpenKeybindings, ToggleVim, ToggleRelativeNumbers,
     AddNextOccurrence, SelectAllOccurrences, AddCursorAbove, AddCursorBelow, CursorsAtLineEnds, UndoCursor,
     FormatDocument, ToggleFormatOnSave, RenameSymbol,
@@ -272,6 +284,11 @@ const NONE: Modifiers = Modifiers::NONE;
 
 /// (command, palette label, shortcut). Order matters for shortcut matching (more modifiers first).
 const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
+    (Cmd::DebugRestart, "Debug: Restart", sc(CMD_SHIFT, Key::F5)),
+    (Cmd::DebugStop, "Debug: Stop", sc(Modifiers::SHIFT, Key::F5)),
+    (Cmd::DebugStepOut, "Debug: Step Out", sc(Modifiers::SHIFT, Key::F11)),
+    (Cmd::ShowDebug, "View: Show Run and Debug", None),
+    (Cmd::ToggleDebugConsole, "View: Toggle Debug Console", sc(CMD_SHIFT, Key::Y)),
     (Cmd::MoveToNextGroup, "View: Move Editor into Next Group", sc(CMD_ALT, Key::ArrowRight)),
     (Cmd::MoveToPrevGroup, "View: Move Editor into Previous Group", sc(CMD_ALT, Key::ArrowLeft)),
     (Cmd::AddCursorAbove, "Selection: Add Cursor Above", sc(CMD_ALT, Key::ArrowUp)),
@@ -369,6 +386,15 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::LspServers, "Language Servers: Show Installed", None),
     (Cmd::LspRestart, "Language Servers: Restart", None),
     (Cmd::ToggleLsp, "Language Servers: Turn On / Off", None),
+    (Cmd::DebugStart, "Debug: Start Debugging / Continue", sc(NONE, Key::F5)),
+    (Cmd::DebugPause, "Debug: Pause", sc(NONE, Key::F6)),
+    (Cmd::DebugStepOver, "Debug: Step Over", sc(NONE, Key::F10)),
+    (Cmd::DebugStepInto, "Debug: Step Into", sc(NONE, Key::F11)),
+    (Cmd::ToggleBreakpoint, "Debug: Toggle Breakpoint", sc(NONE, Key::F9)),
+    (Cmd::DebugSelect, "Debug: Select and Start Debugging…", None),
+    (Cmd::DebugOpenLaunch, "Debug: Open launch.json", None),
+    (Cmd::DebugAdapters, "Debug: Show Installed Debuggers", None),
+    (Cmd::RemoveAllBreakpoints, "Debug: Remove All Breakpoints", None),
     (Cmd::ReloadExtensions, "Extensions: Reload", None),
     (Cmd::InstallExtensionFolder, "Extensions: Install from Folder…", None),
     (Cmd::InstallExtensionGit, "Extensions: Install from Git URL…", None),
@@ -391,6 +417,8 @@ enum PalMode {
     TabSize,
     Info { shortcuts: bool },
     Servers,
+    DebugConfigs,
+    Debuggers,
     Symbols,
 }
 
@@ -404,6 +432,7 @@ enum PalAction {
     Language(String),
     Line(usize, usize),
     TabSize(usize),
+    Debug(String),
     /// 0-based line and char column of a symbol's name.
     Symbol(usize, usize),
     None,
@@ -441,6 +470,8 @@ enum InputKind {
     NewFile(PathBuf),
     NewFolder(PathBuf),
     Rename(PathBuf),
+    BreakpointCondition(PathBuf, usize),
+    Logpoint(PathBuf, usize),
     ExtensionGit,
     NewExtension,
 }
@@ -457,6 +488,7 @@ enum SideView {
     Explorer,
     Search,
     Git,
+    Debug,
     Outline,
     Extensions,
 }
@@ -555,6 +587,8 @@ pub struct App {
     live: Option<LiveServer>,
     completion: Option<Completion>,
     hover: HoverState,
+    debug: Debugger,
+    dbg: DebugUi,
     /// Shortcuts in effect (defaults + the user's overrides), most specific first.
     keymap: Vec<(Cmd, KeyboardShortcut)>,
     /// The settings / keyboard shortcuts screen, when open.
@@ -737,8 +771,11 @@ impl App {
             vim_view: None,
             vim_actions: vec![],
             live: None,
+            debug: Debugger::new(Some(cc.egui_ctx.clone())),
+            dbg: DebugUi::default(),
         };
         app.rebuild_keymap();
+        app.debug.breakpoints = app.settings.breakpoints.iter().filter(|(p, l)| p.is_file() && !l.is_empty()).cloned().collect();
         // `polyglot ssh://host/path`: connect in the background, the dialog shows progress.
         if let Some(uri) = start.folder.as_ref().filter(|f| remote::is_remote(f)) {
             app.connect = Some(remote_ui::ConnectDialog::connecting(&uri.to_string_lossy(), &cc.egui_ctx));
@@ -808,6 +845,9 @@ impl App {
     }
 
     fn open_file(&mut self, path: &Path) -> Option<usize> {
+        // One spelling per file, so breakpoints and debugger stops find their tab.
+        let canonical = path.canonicalize().ok();
+        let path = canonical.as_deref().unwrap_or(path);
         if let Some(i) = self.docs.iter().position(|d| d.path.as_deref() == Some(path)) {
             self.set_active(Some(i));
             self.selected = Some(path.to_path_buf());
@@ -918,6 +958,7 @@ impl App {
                 d.saved = Saved::of(&d.text);
                 self.git.last = 0.0;
                 self.lsp.saved(&path);
+                self.debug.sync_file(&path);
                 self.devices.saved(&path);
                 if let Some(live) = &self.live {
                     live.saved(&path);
@@ -1163,6 +1204,28 @@ impl App {
             Cmd::PickLanguage => self.open_palette(PalMode::Languages, ""),
             Cmd::TabSize => self.open_palette(PalMode::TabSize, ""),
             Cmd::LspServers => self.open_palette(PalMode::Servers, ""),
+            Cmd::DebugStart => self.debug_start(ctx),
+            Cmd::DebugStop => self.debug.stop(),
+            Cmd::DebugRestart => {
+                if self.debug.last.is_some() { self.debug.restart() } else { self.debug_start(ctx) }
+            }
+            Cmd::DebugPause => self.debug.pause(),
+            Cmd::DebugStepOver => self.debug.step_over(),
+            Cmd::DebugStepInto => self.debug.step_in(),
+            Cmd::DebugStepOut => self.debug.step_out(),
+            Cmd::ToggleBreakpoint => self.toggle_breakpoint_here(),
+            Cmd::RemoveAllBreakpoints => {
+                self.debug.remove_all_breakpoints();
+                self.store_breakpoints();
+            }
+            Cmd::ShowDebug => {
+                self.side = SideView::Debug;
+                self.settings.show_sidebar = true;
+            }
+            Cmd::ToggleDebugConsole => self.dbg.console_open = !self.dbg.console_open,
+            Cmd::DebugSelect => self.open_palette(PalMode::DebugConfigs, ""),
+            Cmd::DebugAdapters => self.open_palette(PalMode::Debuggers, ""),
+            Cmd::DebugOpenLaunch => self.open_launch_json(ctx),
             Cmd::LspRestart => {
                 self.lsp.restart();
                 self.completion = None;
@@ -2526,6 +2589,26 @@ impl App {
                     items.sort_by(|a, b| b.0.cmp(&a.0));
                 }
             }
+            PalMode::DebugConfigs => {
+                let mut names = vec![debug_ui::CURRENT_FILE.to_string()];
+                if let Some(root) = self.ws.as_ref().map(|w| w.root.clone()) {
+                    names.extend(debugger::load_configs(&root).0.iter().filter_map(|c| c.get("name").and_then(|n| n.as_str()).map(str::to_string)));
+                }
+                for n in names {
+                    if let Some((score, m)) = fuzzy(&q, &n) {
+                        let detail = if n == debug_ui::CURRENT_FILE { "the open file".to_string() } else { "launch.json".into() };
+                        items.push((score, item(n.clone(), detail, String::new(), m, PalAction::Debug(n))));
+                    }
+                }
+            }
+            PalMode::Debuggers => {
+                for (lang, res) in debugger::report() {
+                    let (detail, hint) = match res { Ok(a) => (a, "installed".to_string()), Err(e) => (e, String::new()) };
+                    if let Some((score, m)) = fuzzy(&q, lang) {
+                        items.push((score, item(lang.to_string(), detail, hint, m, PalAction::None)));
+                    }
+                }
+            }
             PalMode::Info { shortcuts } => {
                 if *shortcuts {
                     for (cmd, label, _) in COMMANDS {
@@ -2597,6 +2680,8 @@ impl App {
             PalMode::Info { shortcuts: true } => "Keyboard shortcuts (type to filter)",
             PalMode::Info { shortcuts: false } => "Languages with syntax highlighting (type to filter)",
             PalMode::Servers => "Language servers found on this computer (type to filter)",
+            PalMode::DebugConfigs => "Pick a debug configuration to start",
+            PalMode::Debuggers => "Debug adapters found on this computer",
             PalMode::Symbols => "Go to a symbol in this file",
         };
         let mut clicked_outside = false;
@@ -2717,6 +2802,13 @@ impl App {
                     }
                 }
                 Some(PalAction::TabSize(n)) => self.settings.tab_size = n,
+                Some(PalAction::Debug(name)) => {
+                    self.settings.debug_config = Some(name);
+                    if self.debug.active() {
+                        self.debug.stop();
+                    }
+                    self.debug_start(ctx);
+                }
                 Some(PalAction::Symbol(l, c)) => {
                     if let Some(i) = self.active() {
                         self.goto_line_col(i, l, c);
@@ -3448,6 +3540,14 @@ impl App {
             _ => None,
         };
         let ws_root = self.ws.as_ref().map(|w| w.root.clone());
+        // Breakpoints (line, enabled, verified, has condition/log) and where the debugger is paused.
+        let doc_path = self.docs[i].path.clone();
+        let bps: HashMap<usize, (bool, Option<bool>, bool)> = doc_path.as_ref().and_then(|p| self.debug.breakpoints.get(p)).map(|l| {
+            l.iter().map(|b| (b.line, (b.enabled, b.verified, !b.condition.is_empty() || !b.log.is_empty()))).collect()
+        }).unwrap_or_default();
+        let stop_at = doc_path.as_ref().and_then(|p| self.debug.stop_line(p));
+        let mut bp_click: Option<usize> = None;
+        let mut bp_menu: Option<(usize, u8)> = None;
         let hl = &self.hl;
         let d = &mut self.docs[i];
         let path = d.path.clone();
@@ -3684,6 +3784,8 @@ impl App {
             m
         };
         let prev_len = d.text.len();
+        // Files with breakpoints keep the text from before this frame's edit, to move them with it.
+        let before_edit = if bps.is_empty() || ui.input(|i| i.events.is_empty()) { None } else { Some(d.text.clone()) };
         let mut scroll = ScrollArea::both().id_salt(view.with("scroll")).auto_shrink(false);
         if let Some(line) = scroll_to {
             let visible = ui.available_height();
@@ -3719,17 +3821,58 @@ impl App {
                 // Gutter with line numbers
                 let digits = line_count.to_string().len().max(3);
                 let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
-                let gutter_w = digits as f32 * char_w + 42.0;
+                // 18 px on the left for breakpoints.
+                let gutter_w = digits as f32 * char_w + 60.0;
                 let (gutter_rect, gutter_resp) = ui.allocate_exact_size(Vec2::new(gutter_w, visual_rows as f32 * row_h + 4.0), Sense::click());
                 let clip = ui.clip_rect();
                 let first = (((clip.top() - gutter_rect.top()) / row_h).floor().max(0.0)) as usize;
                 let last = (((clip.bottom() - gutter_rect.top()) / row_h).ceil() as usize + 1).min(visual_rows);
+                // The breakpoint column: left of the line numbers.
+                let bp_x = gutter_rect.left() + 18.0;
+                let in_bp_col = |x: f32| x < gutter_rect.left() + 28.0;
+                let hover_bp_row = gutter_resp.hover_pos().filter(|p| in_bp_col(p.x)).map(|p| ((p.y - gutter_rect.top() - 2.0) / row_h).floor().max(0.0) as usize);
+                if gutter_resp.secondary_clicked() {
+                    if let Some(pos) = gutter_resp.interact_pointer_pos() {
+                        let row = ((pos.y - gutter_rect.top() - 2.0) / row_h).floor().max(0.0) as usize;
+                        ui.ctx().data_mut(|m| m.insert_temp(view.with("bp-menu-line"), line_of_row(row)));
+                    }
+                }
+                let menu_line = ui.ctx().data(|m| m.get_temp::<usize>(view.with("bp-menu-line")));
+                if d.path.is_some() {
+                    gutter_resp.context_menu(|ui| {
+                        let Some(line) = menu_line else { return };
+                        let has = bps.get(&line);
+                        ui.label(RichText::new(format!("Line {}", line + 1)).weak());
+                        if ui.button(if has.is_some() { "Remove Breakpoint" } else { "Add Breakpoint" }).clicked() {
+                            bp_menu = Some((line, 0));
+                            ui.close();
+                        }
+                        if ui.button(if has.map(|b| b.2).unwrap_or(false) { "Edit Condition…" } else { "Add Conditional Breakpoint…" }).clicked() {
+                            bp_menu = Some((line, 1));
+                            ui.close();
+                        }
+                        if ui.button("Add Logpoint…").clicked() {
+                            bp_menu = Some((line, 2));
+                            ui.close();
+                        }
+                        if let Some(b) = has {
+                            if ui.button(if b.0 { "Disable Breakpoint" } else { "Enable Breakpoint" }).clicked() {
+                                bp_menu = Some((line, 3));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
                 // Click a fold chevron to fold or unfold that region.
                 if gutter_resp.clicked() {
                     if let Some(pos) = gutter_resp.interact_pointer_pos() {
                         let row = ((pos.y - gutter_rect.top() - 2.0) / row_h).floor().max(0.0) as usize;
                         let line = line_of_row(row);
-                        if let Some(r) = d.folds.range_at(line) {
+                        if in_bp_col(pos.x) {
+                            if line < line_count {
+                                bp_click = Some(line);
+                            }
+                        } else if let Some(r) = d.folds.range_at(line) {
                             if !d.folds.folded.remove(&r.start) {
                                 d.folds.folded.insert(r.start);
                                 // Move a cursor that would end up hidden onto the header.
@@ -3750,6 +3893,13 @@ impl App {
                     ui.painter().rect_filled(r, 0.0, line_hl);
                     ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(gutter_rect.left() + 6.0, y + 3.0), Vec2::new(3.0, row_h - 6.0)), 1.5, accent);
                 }
+                // The line the debugger is paused on: a yellow band (green for a caller's frame).
+                if let Some((line, top)) = stop_at {
+                    let y = gutter_rect.top() + 2.0 + row_of(line) as f32 * row_h;
+                    let c = if top { Color32::from_rgb(246, 190, 72) } else { Color32::from_rgb(90, 190, 120) };
+                    let r = egui::Rect::from_min_size(egui::pos2(clip.left(), y), Vec2::new(clip.width() + 10_000.0, row_h));
+                    ui.painter().rect_filled(r, 0.0, c.gamma_multiply(0.16));
+                }
                 if !settings.word_wrap {
                     let mut ln = line_of_row(first);
                     let mut spans = hidden.iter().peekable();
@@ -3767,6 +3917,39 @@ impl App {
                         };
                         let number = if settings.relative_line_numbers && ln + 1 != cursor_line { (ln + 1).abs_diff(cursor_line) } else { ln + 1 };
                         ui.painter().text(egui::pos2(gutter_rect.right() - 30.0, y), egui::Align2::RIGHT_TOP, number.to_string(), font.clone(), color);
+                        // Breakpoint dot: red, hollow when disabled, gray when the debugger couldn't bind it;
+                        // a faint dot under the pointer offers one.
+                        let c = egui::pos2(bp_x, y + row_h / 2.0);
+                        let rad = (row_h * 0.26).clamp(3.5, 6.0);
+                        let red = Color32::from_rgb(229, 72, 77);
+                        match bps.get(&ln) {
+                            Some(&(enabled, verified, special)) => {
+                                let col = if verified == Some(false) { gutter_fg } else { red };
+                                if enabled {
+                                    ui.painter().circle_filled(c, rad, col);
+                                    if special {
+                                        // Conditional or logpoint: a small mark inside.
+                                        ui.painter().rect_filled(egui::Rect::from_center_size(c, Vec2::new(rad, 1.6)), 0.5, Color32::WHITE);
+                                    }
+                                } else {
+                                    ui.painter().circle_stroke(c, rad - 0.5, egui::Stroke::new(1.5, col));
+                                }
+                            }
+                            None if hover_bp_row == Some(row) => {
+                                ui.painter().circle_filled(c, rad, red.gamma_multiply(0.4));
+                            }
+                            None => {}
+                        }
+                        if stop_at.map(|s| s.0) == Some(ln) {
+                            // Execution arrow over the breakpoint column.
+                            let k = rad * 1.1;
+                            let col = if stop_at.map(|s| s.1).unwrap_or(true) { Color32::from_rgb(246, 190, 72) } else { Color32::from_rgb(90, 190, 120) };
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                vec![egui::pos2(c.x - k * 1.2, c.y - k * 0.55), egui::pos2(c.x + k * 0.1, c.y - k * 0.55), egui::pos2(c.x + k * 0.1, c.y - k), egui::pos2(c.x + k * 1.2, c.y), egui::pos2(c.x + k * 0.1, c.y + k), egui::pos2(c.x + k * 0.1, c.y + k * 0.55), egui::pos2(c.x - k * 1.2, c.y + k * 0.55)],
+                                col,
+                                egui::Stroke::new(1.0, Color32::from_black_alpha(90)),
+                            ));
+                        }
                         if let Some(r) = d.folds.range_at(ln) {
                             let folded = d.folds.folded.contains(&r.start);
                             if folded || show_chevrons {
@@ -3902,6 +4085,9 @@ impl App {
                 outline::shift(&mut d.outline.symbols, cursor_line.min(new_line).saturating_sub(1), lines_now as isize - d.outline.lines as isize);
             }
             d.outline.lines = lines_now;
+            if let (Some(p), Some(old)) = (&doc_path, &before_edit) {
+                self.debug.shift_for_edit(p, old, &d.text);
+            }
             // Auto-indent after Enter
             if let Some(r) = te.cursor_range {
                 let c = r.primary.index.0;
@@ -4248,6 +4434,31 @@ impl App {
         }
         if let Some((at, trigger)) = want_completion {
             self.request_completion(i, at, trigger);
+        }
+        if let Some(p) = &doc_path {
+            if let Some(line) = bp_click {
+                self.debug.toggle_breakpoint(p, line);
+                self.store_breakpoints();
+            }
+            match bp_menu {
+                Some((line, 0)) => {
+                    self.debug.toggle_breakpoint(p, line);
+                    self.store_breakpoints();
+                }
+                Some((line, 1)) => {
+                    let value = self.debug.breakpoint(p, line).map(|b| b.condition.clone()).unwrap_or_default();
+                    self.modal = Some(Modal::Input { title: format!("Break on line {} when this expression is true (empty: always)", line + 1), value, kind: InputKind::BreakpointCondition(p.clone(), line), focus: true });
+                }
+                Some((line, 2)) => {
+                    let value = self.debug.breakpoint(p, line).map(|b| b.log.clone()).unwrap_or_default();
+                    self.modal = Some(Modal::Input { title: format!("Log this message at line {} instead of pausing. Put expressions in {{braces}}.", line + 1), value, kind: InputKind::Logpoint(p.clone(), line), focus: true });
+                }
+                Some((line, _)) => {
+                    self.debug.edit_breakpoint(p, line, |b| b.enabled = !b.enabled);
+                    self.store_breakpoints();
+                }
+                None => {}
+            }
         }
     }
 
@@ -4750,6 +4961,14 @@ impl App {
             return;
         }
         match m {
+            Modal::Input { value, kind: InputKind::BreakpointCondition(p, line), .. } => {
+                self.debug.edit_breakpoint(&p, line, |b| b.condition = value.trim().to_string());
+                self.store_breakpoints();
+            }
+            Modal::Input { value, kind: InputKind::Logpoint(p, line), .. } => {
+                self.debug.edit_breakpoint(&p, line, |b| b.log = value.trim().to_string());
+                self.store_breakpoints();
+            }
             Modal::Input { value, kind, .. } => {
                 let value = value.trim().to_string();
                 if value.is_empty() {
@@ -4785,6 +5004,7 @@ impl App {
                         }
                     }
                     InputKind::NewFolder(dir) => rfs::create_dir_all(&dir.join(&value)).map(|_| None),
+                    InputKind::BreakpointCondition(..) | InputKind::Logpoint(..) => Ok(None),
                     InputKind::Rename(p) => {
                         let to = p.with_file_name(&value);
                         if rfs::exists(&to) { Err(std::io::Error::other("That name is already taken")) } else {
@@ -5408,6 +5628,9 @@ impl eframe::App for App {
         for ev in self.lsp.poll() {
             self.on_lsp(ev, &ctx);
         }
+        for ev in self.debug.poll() {
+            self.on_debug(ev, &ctx);
+        }
         self.check_format_timeout(&ctx);
 
         // Claude Code: follow the open folder, apply what the background process reported.
@@ -5504,7 +5727,12 @@ impl eframe::App for App {
                 let full = ui.max_rect();
                 let pill_w = (full.width() * 0.42).clamp(220.0, 520.0);
                 let pill = egui::Rect::from_center_size(egui::pos2(full.center().x, full.center().y), Vec2::new(pill_w, 30.0));
-                let resp = ui.interact(pill, Id::new("search-pill"), Sense::click());
+                let debugging = self.debug.active();
+                if debugging {
+                    self.debug_pill(ui, full, accent, card);
+                }
+                let resp = ui.interact(if debugging { egui::Rect::NOTHING } else { pill }, Id::new("search-pill"), Sense::click());
+                if !debugging {
                 let vis = ui.visuals();
                 ui.painter().rect_filled(pill, 15.0, if resp.hovered() { card.gamma_multiply(1.0).lerp_to_gamma(accent, 0.08) } else { card });
                 ui.painter().rect_stroke(pill, 15.0, egui::Stroke::new(1.0, if resp.hovered() { accent.gamma_multiply(0.6) } else { vis.widgets.noninteractive.bg_stroke.color }), egui::StrokeKind::Inside);
@@ -5514,6 +5742,7 @@ impl eframe::App for App {
                 ui.painter().text(pill.right_center() - Vec2::new(14.0, 0.0), egui::Align2::RIGHT_CENTER, kb, FontId::monospace(11.5), vis.text_color().gamma_multiply(0.45));
                 if resp.clicked() {
                     self.pending_cmds.push(Cmd::QuickOpen);
+                }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -5543,6 +5772,9 @@ impl eframe::App for App {
                         ui.separator();
                         item(ui, "Terminal", Cmd::ToggleTerminal);
                         item(ui, "New Terminal", Cmd::NewTerminal);
+                        item(ui, "Start Debugging", Cmd::DebugStart);
+                        item(ui, "Toggle Breakpoint", Cmd::ToggleBreakpoint);
+                        item(ui, "Debug Console", Cmd::ToggleDebugConsole);
                         item(ui, "Simulators", Cmd::ToggleDevices);
                         item(ui, "Git: Commit", Cmd::GitCommit);
                         item(ui, "Git: Pull", Cmd::GitPull);
@@ -5601,6 +5833,14 @@ impl eframe::App for App {
                     if icons::button(ui, Icon::Palette, 30.0, false, "Color theme").clicked() {
                         self.pending_cmds.push(Cmd::PickTheme);
                     }
+                    let on = self.settings.show_sidebar && self.side == SideView::Debug;
+                    let r = icons::button(ui, Icon::Bug, 30.0, on, "Run and Debug");
+                    if self.debug.active() && !on {
+                        ui.painter().circle_filled(r.rect.right_top() + Vec2::new(-7.0, 7.0), 3.5, Color32::from_rgb(246, 190, 72));
+                    }
+                    if r.clicked() {
+                        if on { self.settings.show_sidebar = false } else { self.pending_cmds.push(Cmd::ShowDebug) }
+                    }
                     let on = self.settings.show_sidebar && self.side == SideView::Git;
                     if icons::button(ui, Icon::Branch, 30.0, on, "Git").clicked() {
                         if on { self.settings.show_sidebar = false } else { self.pending_cmds.push(Cmd::ShowGit) }
@@ -5628,15 +5868,16 @@ impl eframe::App for App {
                         // Segmented switch
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            // Four labelled segments and a square one with the extensions icon.
+                            // Four labelled segments and square ones for Debug and Extensions.
                             let ext_w = 28.0;
-                            let w = ((ui.available_width() - 16.0 - ext_w) / 4.0).floor();
+                            let w = ((ui.available_width() - 20.0 - 2.0 * ext_w) / 4.0).floor();
                             let n = self.git.status.as_ref().map(|s| s.changes.len()).unwrap_or(0);
                             let git_label = if n > 0 { format!("Git · {n}") } else { "Git".to_string() };
-                            for (label, view) in [("Files".to_string(), SideView::Explorer), ("Search".to_string(), SideView::Search), (git_label, SideView::Git), ("Outline".to_string(), SideView::Outline), (String::new(), SideView::Extensions)] {
+                            for (label, view) in [("Files".to_string(), SideView::Explorer), ("Search".to_string(), SideView::Search), (git_label, SideView::Git), ("Outline".to_string(), SideView::Outline), (String::new(), SideView::Debug), (String::new(), SideView::Extensions)] {
                                 let is_ext = view == SideView::Extensions;
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(if is_ext { ext_w } else { w }, 26.0), Sense::click());
-                                let resp = if is_ext { resp.on_hover_text("Extensions") } else { resp };
+                                let is_debug = view == SideView::Debug;
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(if is_ext || is_debug { ext_w } else { w }, 26.0), Sense::click());
+                                let resp = if is_ext { resp.on_hover_text("Extensions") } else if is_debug { resp.on_hover_text("Run and Debug") } else { resp };
                                 let on = self.side == view;
                                 if on {
                                     ui.painter().rect_filled(rect, 8.0, accent.gamma_multiply(0.18));
@@ -5644,7 +5885,12 @@ impl eframe::App for App {
                                     ui.painter().rect_filled(rect, 8.0, ui.visuals().widgets.hovered.weak_bg_fill);
                                 }
                                 let fg = if on { ui.visuals().strong_text_color() } else { ui.visuals().text_color().gamma_multiply(0.6) };
-                                if is_ext {
+                                if is_debug {
+                                    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0)), Icon::Bug, fg);
+                                    if self.debug.active() {
+                                        ui.painter().circle_filled(rect.right_top() + Vec2::new(-6.0, 6.0), 3.0, Color32::from_rgb(246, 190, 72));
+                                    }
+                                } else if is_ext {
                                     icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0)), Icon::Blocks, fg);
                                     if self.ext.problem_count() + self.hl.problems.len() > 0 {
                                         ui.painter().circle_filled(rect.right_top() + Vec2::new(-6.0, 6.0), 3.0, severity_color(2));
@@ -5663,6 +5909,7 @@ impl eframe::App for App {
                             SideView::Explorer => self.explorer_ui(ui),
                             SideView::Search => self.search_ui(ui),
                             SideView::Git => self.git_ui(ui, accent),
+                            SideView::Debug => self.debug_side_ui(ui, accent),
                             SideView::Extensions => self.extensions_ui(ui, accent),
                             SideView::Outline => self.outline_ui(ui, accent),
                         }
@@ -5684,6 +5931,18 @@ impl eframe::App for App {
                     });
                 });
             self.claude_actions(actions);
+        }
+        // ---- Debug console: a floating card under the editor
+        if self.dbg.console_open {
+            let max_h = (ctx.content_rect().height() * 0.6).max(140.0);
+            egui::Panel::bottom("debug-console").default_size(200.0).size_range(100.0..=max_h).resizable(true).show_separator_line(false)
+                .frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 6, right: 10, top: 2, bottom: if self.term.open { 2 } else { 10 } }))
+                .show(ui, |ui| {
+                    egui::Frame::new().fill(editor_bg).corner_radius(14.0).inner_margin(egui::Margin { left: 10, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        self.debug_console_ui(ui, accent);
+                    });
+                });
         }
         // ---- iOS / Android simulators: a floating card on the right
         if self.settings.show_devices {
@@ -5718,7 +5977,7 @@ impl eframe::App for App {
             self.term.focused = false;
         }
 
-        let editor_bottom = if self.term.open { 4 } else { 10 };
+        let editor_bottom = if self.term.open || self.dbg.console_open { 4 } else { 10 };
         // ---- Editors: one floating card per group, with pill tabs on top and status chips at the bottom
         let mut actions = vec![];
         egui::CentralPanel::default().frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 6, right: 10, top: 4, bottom: editor_bottom })).show(ui, |ui| {
@@ -5815,6 +6074,7 @@ impl eframe::App for App {
         if let Some(Palette { mode: PalMode::Themes { original }, .. }) = &self.palette {
             s.theme = original.clone(); // don't persist a theme that is only being previewed
         }
+        s.breakpoints = self.debug.breakpoints.iter().map(|(p, l)| (p.clone(), l.clone())).collect();
         eframe::set_value(storage, eframe::APP_KEY, &s);
     }
 }

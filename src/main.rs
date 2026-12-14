@@ -25,6 +25,7 @@ mod minimap;
 mod multi_cursor;
 mod terminal;
 mod lsp;
+mod debugger;
 mod remote;
 mod remote_ui;
 mod live_server;

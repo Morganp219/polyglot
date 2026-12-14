@@ -17,6 +17,7 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **Files panel** with folders, file badges, new file / folder, rename, delete, and drag-and-drop to open.
 - **Git built in**: branch in the top bar, changed files colored in the file tree, added/changed/deleted line markers in the editor, and a Git panel to stage, unstage, discard, commit, pull and push (`Ctrl+Shift+G`). It runs your own `git`, so SSH keys and credentials just work.
 - **Language servers (LSP)**: completions as you type (or `Ctrl+Space`), go to definition (`F12` or `Ctrl/Cmd`+click), hover info, error / warning squiggles with a problems chip in the status bar (`F8` jumps to the next one), **rename symbol** (`F2`, across every file the server knows about; other files open unsaved so you can review them) and **format document** (`Shift+Alt+F`, or automatically on `Ctrl/Cmd+S`; turn that off with "Format on Save: Turn On / Off"). If the formatter doesn't answer within two seconds the file is saved as it is. Polyglot finds servers you already have installed (rust-analyzer, pyright / basedpyright, typescript-language-server, gopls, clangd, sourcekit-lsp, jdtls, lua-language-server, zls and about 40 more) and starts each one only when you open a file of its language, stopping it again when the last such file closes. "Language Servers: Show Installed" lists what was found and what to install. Pick a different server or turn one off in `~/.config/polyglot/lsp.json`, e.g. `{ "python": { "command": "pylsp" }, "markdown": false }`.
+- **Debugger**: breakpoints (click left of a line number or `F9`; right-click for conditional breakpoints and logpoints), start / continue (`F5`), step over / into / out (`F10` / `F11` / `Shift+F11`), pause, restart and stop from a toolbar that takes the search pill's place while debugging. The Debug view shows variables (expandable, double-click to change a value), watch expressions, the call stack (click a frame to see its variables and line) and exception filters; the debug console shows program output and evaluates expressions. It speaks the Debug Adapter Protocol, like VS Code, with the adapters you have installed: debugpy for Python, lldb-dap, CodeLLDB or GDB 14+ for Rust, C and C++, and Delve for Go. "Debug current file" works without setup (Cargo builds Rust crates, single C/C++ files are compiled with `-g`); `.vscode/launch.json` configurations are read as they are. `POLYGLOT_DAP_TRACE=1` prints the protocol traffic.
 - **Remote folders over SSH** (*Remote: Connect to SSH Host…*, the menu, or `polyglot ssh://me@box/~/project`): browse, open, edit, save, create, rename and delete files on another machine, with quick open, find in files (run with the server's `grep`), Git (the server's `git`) and terminals that open a shell on the server. It uses your own `ssh`, so `~/.ssh/config` hosts, keys, the agent and jump hosts work, and nothing is installed on the server. A password can be typed in the dialog instead; it's kept in memory only. On macOS and Linux all of it shares one SSH connection per host. Language servers and Claude Code stay local and are off for remote files.
 - **Tabs** with unsaved-change dots, middle-click to close, drag to reorder.
 - **Split editors**: open panes side by side or stacked (`Ctrl+\`, the split buttons, or a tab's menu), show the same file in two panes with separate cursors and scroll, and drag tabs between panes. Drop a tab on the edge of a pane to split it there; drag the gap between panes to resize.
@@ -80,6 +81,11 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 | Rename symbol | F2 |
 | Format document | Shift+Alt+F (also on save) |
 | Next problem | F8 |
+| Start debugging / continue | F5 |
+| Stop / restart debugging | Shift+F5 / Ctrl/Cmd+Shift+F5 |
+| Step over / into / out | F10 / F11 / Shift+F11 |
+| Toggle breakpoint | F9 |
+| Debug console | Ctrl/Cmd+Shift+Y |
 
 ## Code layout
 
@@ -94,6 +100,7 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 - `src/split.rs` — split editor layout (groups, panes, moving tabs), with unit tests
 - `src/remote.rs`, `src/remote_ui.rs` — remote folders over SSH (`ssh://` paths, local-or-remote file calls, the connect dialog)
 - `src/lsp.rs` — language server client: server discovery, lazy start/stop, JSON-RPC over stdio, position conversion, snippets, text edits (formatting, rename)
+- `src/debugger.rs` — Debug Adapter Protocol client: adapter discovery, launch.json, builds, sessions; `src/debug_ui.rs` — the Debug view, console and toolbar
 
 ## Roadmap
 

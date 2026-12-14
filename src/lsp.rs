@@ -1337,7 +1337,7 @@ impl Lsp {
     }
 }
 
-fn read_message(r: &mut impl BufRead) -> Option<Value> {
+pub(crate) fn read_message(r: &mut impl BufRead) -> Option<Value> {
     loop {
         let mut len = None;
         loop {
