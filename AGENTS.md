@@ -23,7 +23,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 
 - `src/main.rs` — command line (`polyglot .`, `polyglot file.py`) and window setup
 - `src/app.rs` — the UI: top bar, side panels, tabs, editor, palette, modals
-- `src/highlight.rs` — language detection, incremental highlighting, and the fallback coloring for sparse grammars
+- `src/highlight.rs` — language detection, incremental and lazy highlighting (only up to the lines on screen; big files finish on a background thread), and the fallback coloring for sparse grammars
 - `assets/syntaxes/` — bundled grammars that override bat's (baked in by `build.rs`)
 - `src/syntax_tree.rs` — Tree-sitter structure (folding ranges on a background thread, expand/shrink selection); highlighting stays on syntect. Parsers are created on first use and trees are not kept, to keep memory low
 - `src/workspace.rs` — folder tree, file index, background search
@@ -34,7 +34,8 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/forge.rs` + `src/forge_ui.rs` — "Build a feature": describe a feature, Claude Code writes it into Polyglot's own source on a `feature/<slug>` branch, Polyglot rebuilds, commits and restarts into the new build; undo is `git revert` + rebuild. History lives in `.git/polyglot-features.json` of the source checkout
 - `src/claude.rs` — Claude Code side panel: runs the user's `claude` CLI in stream-json mode, permission cards, `find_claude()`
 - `src/split.rs` — editor groups (split panes): a tree of rows/columns; tabs point at `App::docs` indices, each group has its own view id per document
-- `src/minimap.rs` — minimap beside the editor (draws only visible lines; line tops come from the editor's own layout)
+- `src/code_view.rs` — the code editor widget (replaces egui's `TextEdit` for files): a line index patched on each edit, undo as small diffs shared by every pane, a row map for folds and word wrap, and layout/painting of only the rows on screen. The selection still lives in egui's `TextEditState` under each pane's view id. Edit a document's text through `Doc::set_text` (or the widget), never by assigning `d.text`, so the index and undo stay in step
+- `src/minimap.rs` — minimap beside the editor (draws only visible lines; line tops come from the editor's row map)
 - `src/outline.rs` + `src/outline_ui.rs` — document symbols (from the same background Tree-sitter parse as folding, Markdown headings, or the language server's `documentSymbol` for other languages), the breadcrumbs bar above each pane, the Outline sidebar view and Go to Symbol (Cmd+Shift+O, or `@` in quick open)
 - `src/remote.rs` + `src/remote_ui.rs` — remote folders over SSH: paths look like `ssh://host/abs/path`; `remote::fs` picks local or remote by path (use it instead of `std::fs` for anything that may be in the workspace). Runs the user's `ssh` with one shared connection per host; git and the terminal run on the server; LSP and Claude Code stay local-only. `cargo test --release -- --ignored remote` tests against `ssh localhost`
 - `src/lsp.rs` — language server client (servers start lazily per language and project root; `cargo test --release -- --ignored` runs it against installed servers)

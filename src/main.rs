@@ -9,6 +9,7 @@
 //!   polyglot -w …           stay attached to the terminal until the window closes
 
 mod app;
+mod code_view;
 mod claude_cli;
 mod claude;
 mod devices;

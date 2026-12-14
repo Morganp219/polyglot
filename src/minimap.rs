@@ -7,11 +7,10 @@
 //! stays exact when rows differ in height (fallback glyphs, word wrap).
 //! Each frame it draws just the lines that fit in the strip, as one mesh.
 
-use std::sync::Arc;
-
-use eframe::egui::{self, Color32, Galley, Id, Mesh, Pos2, Rect, Sense, Shape, Ui, Vec2};
+use eframe::egui::{self, Color32, Id, Mesh, Pos2, Rect, Sense, Shape, Ui, Vec2};
 
 use crate::git::{Kind, LineMark};
+use crate::code_view::Lines;
 use crate::highlight::DocHighlight;
 
 /// Width of the minimap strip, in points.
@@ -26,52 +25,25 @@ const MAX_HITS: usize = 20_000;
 /// Per-document cache.
 #[derive(Default)]
 pub struct Cache {
-    key: u64,
-    line_starts: Vec<u32>,
     hits_key: u64,
     /// (line, first char column, length in chars)
     hits: Vec<(u32, u32, u32)>,
-    galley_key: (usize, usize, u32),
+    tops_key: u64,
     /// Top of each line in scroll-content coordinates, plus the bottom of the last.
     tops: Vec<f32>,
 }
 
 impl Cache {
-    fn update_lines(&mut self, text: &str, key: u64) {
-        if self.key == key && !self.line_starts.is_empty() {
+    /// Record where the editor shows each line: `fill` pushes the top of every line
+    /// (in scroll-content coordinates) and then the bottom of the last one. Only
+    /// called again when `key` (text revision, folds, width) changes.
+    pub fn set_tops(&mut self, key: u64, fill: impl FnOnce(&mut Vec<f32>)) {
+        if key == self.tops_key && !self.tops.is_empty() {
             return;
         }
-        self.key = key;
-        self.line_starts.clear();
-        self.line_starts.push(0);
-        self.line_starts.extend(text.match_indices('\n').map(|(i, _)| i as u32 + 1));
-        self.line_starts.shrink_to_fit();
-    }
-
-    fn line<'a>(&self, text: &'a str, ln: usize) -> &'a str {
-        let a = self.line_starts.get(ln).copied().unwrap_or(u32::MAX) as usize;
-        let b = self.line_starts.get(ln + 1).map(|&b| b as usize - 1).unwrap_or(text.len());
-        text.get(a..b.max(a)).unwrap_or("")
-    }
-
-    /// Record where the editor laid out each line. `origin_y` is the galley's
-    /// top in scroll-content coordinates.
-    pub fn set_galley(&mut self, galley: &Arc<Galley>, origin_y: f32) {
-        let key = (Arc::as_ptr(galley) as usize, galley.rows.len(), origin_y.to_bits());
-        if key == self.galley_key && !self.tops.is_empty() {
-            return;
-        }
-        self.galley_key = key;
+        self.tops_key = key;
         self.tops.clear();
-        let mut at_line_start = true;
-        for row in &galley.rows {
-            if at_line_start {
-                self.tops.push(origin_y + row.min_y());
-            }
-            at_line_start = row.ends_with_newline;
-        }
-        let bottom = galley.rows.last().map(|r| r.max_y()).unwrap_or(0.0);
-        self.tops.push(origin_y + bottom);
+        fill(&mut self.tops);
         self.tops.shrink_to_fit();
     }
 
@@ -115,7 +87,7 @@ impl Cache {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (version, text.len(), self.galley_key.0, query, case).hash(&mut h);
+            (version, text.len(), query, case).hash(&mut h);
             h.finish()
         };
         if key == self.hits_key {
@@ -258,16 +230,13 @@ pub fn interact(ui: &Ui, rect: Rect, id: Id, cache: &Cache, offset: f32, view_h:
 }
 
 /// Draw the minimap into `rect`. Call after the editor is shown and
-/// [`Cache::set_galley`] has recorded its layout.
+/// [`Cache::set_tops`] has recorded where lines are.
 #[allow(clippy::too_many_arguments)]
-pub fn paint(ui: &Ui, rect: Rect, id: Id, cache: &mut Cache, text: &str, hl: &DocHighlight, offset: f32, view_h: f32, max_offset: f32, o: &Overlay) {
-    // The galley changes on every edit, which also covers big files that aren't highlighted.
-    let key = hl.version() ^ (text.len() as u64).rotate_left(32) ^ cache.galley_key.0 as u64;
-    cache.update_lines(text, key);
+pub fn paint(ui: &Ui, rect: Rect, id: Id, cache: &mut Cache, text: &str, lines: &Lines, hl: &DocHighlight, offset: f32, view_h: f32, max_offset: f32, o: &Overlay) {
     let Some(g) = cache.geometry(offset, view_h, max_offset) else { return };
     let painter = ui.painter_at(rect);
     let p = g.place(rect.height());
-    let n = cache.line_starts.len();
+    let n = lines.count();
     let first = (p.scroll / LINE_H).floor() as usize;
     let last = (first + (rect.height() / LINE_H).ceil() as usize + 1).min(n);
     let y_of = |ln: usize| rect.top() + ln as f32 * LINE_H - p.scroll;
@@ -288,7 +257,7 @@ pub fn paint(ui: &Ui, rect: Rect, id: Id, cache: &mut Cache, text: &str, hl: &Do
     let mut mesh = Mesh::default();
     let dim = |c: Color32| c.gamma_multiply(0.72);
     for ln in first..last {
-        let line = cache.line(text, ln);
+        let line = lines.line(text, ln);
         let y = y_of(ln) + 0.25;
         let mut spans = hl.line_spans(ln);
         let (mut span_end, mut color) = match spans.next() {
@@ -432,13 +401,5 @@ mod tests {
         assert_eq!(find_hits(t, "foo", false), vec![(0, 8, 3), (1, 0, 3), (1, 4, 3)]);
         assert!(find_hits(t, "", false).is_empty());
         assert_eq!(find_hits("éé x", "x", true), vec![(0, 3, 1)]);
-    }
-
-    #[test]
-    fn line_lookup() {
-        let mut c = Cache::default();
-        let t = "one\ntwo\n\nfour";
-        c.update_lines(t, 1);
-        assert_eq!((c.line(t, 0), c.line(t, 1), c.line(t, 2), c.line(t, 3), c.line(t, 4)), ("one", "two", "", "four", ""));
     }
 }

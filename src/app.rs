@@ -12,6 +12,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::claude::{self, ClaudePanel};
+use crate::code_view;
 use crate::edit_ops::{self, Edit};
 use crate::multi_cursor::{self, Cursors, Sel};
 use crate::icons::{self, Icon};
@@ -145,6 +146,9 @@ pub struct Doc {
     sel_stack: Vec<(usize, usize)>,
     sel_last: Option<(usize, usize)>,
     outline: DocOutline,
+    /// Where lines start (patched on each edit) and the undo history, shared by all panes.
+    lines: crate::code_view::Lines,
+    history: crate::code_view::History,
 }
 
 /// Symbols of a document for breadcrumbs, the outline and Go to Symbol.
@@ -207,7 +211,23 @@ impl Folds {
 }
 impl Doc {
     fn dirty(&self) -> bool {
-        self.saved.len != self.text.len() || self.saved != Saved::of(&self.text)
+        self.saved.len != self.text.len() || self.saved.hash != self.hash()
+    }
+
+    /// Hash of the text, computed once per change.
+    fn hash(&self) -> u64 {
+        self.lines.hash(&self.text)
+    }
+
+    /// The text with its line index and undo history, for editing.
+    fn buf(&mut self) -> crate::code_view::Buf<'_> {
+        self.lines.sync(&self.text);
+        crate::code_view::Buf { text: &mut self.text, lines: &mut self.lines, history: &mut self.history }
+    }
+
+    /// Replace the text (an edit command, a reload). Undo records only what changed.
+    fn set_text(&mut self, text: String) {
+        self.buf().set(text);
     }
 }
 
@@ -224,12 +244,6 @@ impl Saved {
         text.hash(&mut h);
         Self { len: text.len(), hash: h.finish() }
     }
-}
-
-/// Undo snapshots are full copies of the file, so big files get fewer of them.
-fn undo_limit_for(len: usize) -> usize {
-    const BUDGET: usize = 32 * 1024 * 1024;
-    (BUDGET / len.max(1)).clamp(10, 100)
 }
 
 // ------------------------------------------------------------------ commands
@@ -681,13 +695,6 @@ fn word_start(text: &str, cursor: usize) -> usize {
     cursor - n
 }
 
-fn text_hash(s: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
-}
-
 fn severity_color(sev: u8) -> Color32 {
     match sev {
         1 => Color32::from_rgb(243, 90, 100),
@@ -887,6 +894,8 @@ impl App {
             sel_stack: vec![],
             sel_last: None,
             outline: DocOutline::default(),
+            lines: Default::default(),
+            history: Default::default(),
         };
         self.next_id += 1;
         self.docs.push(doc);
@@ -919,6 +928,8 @@ impl App {
             sel_stack: vec![],
             sel_last: None,
             outline: DocOutline::default(),
+            lines: Default::default(),
+            history: Default::default(),
         });
         self.next_id += 1;
         self.set_active(Some(self.docs.len() - 1));
@@ -1114,7 +1125,7 @@ impl App {
         let d = &mut self.docs[i];
         let sel = TextEditStateExt::selection(ctx, view);
         if let Some(e) = f(&d.text, sel) {
-            d.text = e.text;
+            d.set_text(e.text);
             d.jump = Some(e.sel);
             // Line commands act on the primary cursor; the others would point at stale text.
             clear_cursors(ctx, view);
@@ -1190,10 +1201,10 @@ impl App {
                     match on_disk {
                         Some(t) => {
                             d.saved = Saved::of(&t);
-                            d.text = t;
+                            d.set_text(t);
                         }
                         // Not on disk yet (or untitled): revert to empty.
-                        None => d.text.clear(),
+                        None => d.set_text(String::new()),
                     }
                 }
             }
@@ -1628,16 +1639,16 @@ impl App {
                 if d.folds.pending == r.key {
                     d.folds.pending = 0;
                 }
-                if hash_text(&d.text) == r.key {
+                if d.lines.rev() == r.key {
                     // Files without a grammar keep what the language server sent.
                     if !r.symbols.is_empty() || outline::has_local_symbols(Lang::detect(d.path.as_deref(), &d.syntax), d.path.as_deref(), &d.syntax) {
                         d.outline.symbols = r.symbols;
-                        d.outline.lines = d.text.split('\n').count();
+                        d.outline.lines = d.lines.count();
                     }
                     let f = &mut d.folds;
                     f.ranges = r.ranges;
                     f.key = r.key;
-                    f.lines = d.text.split('\n').count();
+                    f.lines = d.lines.count();
                     let starts: std::collections::HashSet<usize> = f.ranges.iter().map(|r| r.start).collect();
                     f.folded.retain(|s| starts.contains(s));
                 }
@@ -1651,7 +1662,9 @@ impl App {
         let tab = self.settings.tab_size;
         for i in shown {
         let Some(d) = self.docs.get_mut(i) else { continue };
-        let key = hash_text(&d.text);
+        // The text revision changes with every edit, and is cheaper than hashing big files.
+        d.lines.sync(&d.text);
+        let key = d.lines.rev();
         // No grammar for this file: ask the language server for the outline instead.
         if self.settings.lsp && d.outline.lsp_key != key && now - d.last_edit > 0.4 {
             if let Some(p) = d.path.as_deref() {
@@ -1753,7 +1766,7 @@ impl App {
                                 if d.dirty() { continue; }
                                 if let Some(t) = d.path.as_ref().and_then(|p| rfs::read_to_string(p).ok()) {
                                     let t = t.replace("\r\n", "\n");
-                                    if t != d.text { d.saved = Saved::of(&t); d.text = t; }
+                                    if t != d.text { d.saved = Saved::of(&t); d.set_text(t); }
                                 }
                                 d.head = None;
                             }
@@ -2013,7 +2026,7 @@ impl App {
             let s = TextEditStateExt::selection(ctx, self.view_id(self.layout.focused, i));
             sel = (s.0.min(s.1), s.0.max(s.1));
             vars.file = d.path.clone();
-            vars.line = edit_ops::line_col(&d.text, s.1).0;
+            vars.line = d.lines.line_of_char(s.1);
             vars.selected = d.text.chars().skip(sel.0).take(sel.1 - sel.0).collect();
         }
         let line = ext::expand(&c.cmd.run, &vars, &c.ext_dir);
@@ -2032,7 +2045,7 @@ impl App {
             Some(d) => {
                 // Stdin gets the selection, or the whole file when nothing is selected.
                 let input = if c.cmd.output == Output::ReplaceDocument || sel.0 == sel.1 { d.text.clone() } else { vars.selected.clone() };
-                (input, text_hash(&d.text), d.path.clone())
+                (input, d.hash(), d.path.clone())
             }
             None => (String::new(), 0, None),
         };
@@ -2074,12 +2087,12 @@ impl App {
                 Output::NewFile => {
                     self.new_untitled();
                     if let Some(j) = self.active() {
-                        self.docs[j].text = out;
+                        self.docs[j].set_text(out);
                         self.docs[j].jump = Some((0, 0));
                     }
                 }
                 Output::ReplaceSelection | Output::ReplaceDocument | Output::Insert => {
-                    let ok = self.docs.get(i).map(|d| d.path == path && text_hash(&d.text) == hash).unwrap_or(false);
+                    let ok = self.docs.get(i).map(|d| d.path == path && d.hash() == hash).unwrap_or(false);
                     if !ok {
                         self.notify(format!("{}: the file changed while it ran, so its output wasn't applied", r.title));
                         continue;
@@ -2103,9 +2116,9 @@ impl App {
                         self.notify(format!("{}: no changes", r.title));
                         continue;
                     }
-                    let (ba, bb) = (edit_ops::char_to_byte(&d.text, a), edit_ops::char_to_byte(&d.text, b));
                     let n = new.chars().count();
-                    d.text.replace_range(ba..bb, &new);
+                    d.buf().replace(a, b, &new, (a, b), code_view::EditKind::Other, 0.0);
+                    d.history.seal();
                     d.last_edit = 0.0;
                     d.jump = Some(if r.output == Output::Insert { (a + n, a + n) } else if b - a < d.text.chars().count() && sel.0 != sel.1 { (a, a + n) } else { (sel.1.min(d.text.chars().count()), sel.1.min(d.text.chars().count())) });
                 }
@@ -2351,7 +2364,7 @@ impl App {
             let on_disk = Saved::of(&text);
             if !d.dirty() {
                 d.saved = on_disk;
-                d.text = text;
+                d.set_text(text);
             } else if on_disk != d.saved {
                 conflicts.push(d.title.clone());
             }
@@ -3122,7 +3135,8 @@ impl App {
         for p in paths {
             if let Some(d) = self.docs.iter_mut().find(|d| d.path.as_ref() == Some(&p)) {
                 n += re.find_iter(&d.text).count();
-                d.text = re.replace_all(&d.text, rep.as_str()).into_owned();
+                let new = re.replace_all(&d.text, rep.as_str()).into_owned();
+                d.set_text(new);
                 let i = self.docs.iter().position(|d| d.path.as_ref() == Some(&p)).unwrap();
                 self.save(i, false);
             } else if let Ok(t) = rfs::read_to_string(&p) {
@@ -3555,7 +3569,8 @@ impl App {
         // Rows in the text are snapped to whole pixels, so the gutter must be too or line numbers drift.
         let ppp = ui.ctx().pixels_per_point();
         let row_h = (ui.fonts_mut(|f| f.row_height(&font)) * ppp).round() / ppp;
-        let line_count = d.text.split('\n').count();
+        d.lines.sync(&d.text);
+        let line_count = d.lines.count();
 
         // ---- Vim: keys go to the Vim engine before the text widget sees them.
         let mut vim_moved = false;
@@ -3607,15 +3622,11 @@ impl App {
                 let new_range = CCursorRange::two(CCursor::new(b.sel.0), CCursor::new(b.sel.1));
                 if b.changed && b.text != d.text {
                     // Separate undo steps for each Vim change, so `u` undoes one `dd` at a time.
-                    let old_range = st.cursor.char_range().unwrap_or_default();
-                    let mut u = st.undoer();
-                    u.add_undo(&(old_range, d.text.clone()));
-                    u.add_undo(&(new_range, b.text.clone()));
-                    st.set_undoer(u);
                     let old_lines = line_count;
-                    d.text = b.text;
+                    d.history.seal();
+                    d.set_text(b.text);
                     d.last_edit = ui.input(|i| i.time);
-                    let new_lines = d.text.split('\n').count();
+                    let new_lines = d.lines.count();
                     if new_lines != old_lines {
                         d.folds.shift(cursor_line.saturating_sub(1), new_lines);
                     }
@@ -3635,7 +3646,7 @@ impl App {
             }
         }
         let vim_block = settings.vim_mode && self.vim.mode != vim::Mode::Insert;
-        let line_count = d.text.split('\n').count();
+        let line_count = d.lines.count();
 
         // Apply a pending selection (go to line, search result, edit command)
         let mut scroll_to = None;
@@ -3645,41 +3656,50 @@ impl App {
             st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
             st.store(ui.ctx(), view);
             ui.memory_mut(|m| m.request_focus(view));
-            let line = edit_ops::line_col(&d.text, b.max(a)).0;
+            let line = d.lines.line_of_char(b.max(a)) + 1;
             d.folds.reveal(line - 1);
             scroll_to = Some(line);
         }
-        // Folded regions: hidden line spans and the mapping between lines and visual rows.
+        // Folded regions and word wrap: the mapping between lines and visual rows.
         let hidden = d.folds.hidden();
-        let hidden_total: usize = hidden.iter().map(|(a, b)| b + 1 - a).sum();
-        let visual_rows = line_count.saturating_sub(hidden_total).max(1);
-        // 0-based line -> 0-based visual row (a hidden line maps to its header's row).
-        let row_of = |line: usize| -> usize {
-            let mut row = line;
-            for &(a, b) in &hidden {
-                if a > line { break; }
-                row = row.saturating_sub(b.min(line) + 1 - a);
+        let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        // 18 px on the left for breakpoints.
+        let gutter_w = line_count.to_string().len().max(3) as f32 * char_w + 60.0;
+        // Minimap strip on the right, editor to its left.
+        let full = ui.available_rect_before_wrap();
+        let show_minimap = settings.minimap && full.width() > 480.0;
+        let mm_rect = egui::Rect::from_min_max(egui::pos2(full.right() - crate::minimap::WIDTH, full.top()), full.right_bottom() - Vec2::new(8.0, 0.0));
+        let editor_rect = if show_minimap { full.with_max_x(mm_rect.left()) } else { full };
+        let wrap_cols = settings.word_wrap.then(|| (((editor_rect.width() - gutter_w - 16.0) / char_w).floor().max(8.0)) as usize);
+        let rows: std::sync::Arc<code_view::RowMap> = match wrap_cols {
+            None => std::sync::Arc::new(code_view::RowMap::plain(&hidden, line_count)),
+            Some(cols) => {
+                // Wrapping walks the whole file, so it is redone only when the text, folds or width change.
+                let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (d.lines.rev(), &hidden, cols).hash(&mut h); h.finish() };
+                let cached = ui.ctx().data(|m| m.get_temp::<(u64, std::sync::Arc<code_view::RowMap>)>(view.with("rows"))).filter(|c| c.0 == key);
+                match cached {
+                    Some((_, r)) => r,
+                    None => {
+                        let r = std::sync::Arc::new(code_view::RowMap::wrapped(&d.text, &d.lines, &hidden, cols));
+                        ui.ctx().data_mut(|m| m.insert_temp(view.with("rows"), (key, r.clone())));
+                        r
+                    }
+                }
             }
-            row
         };
-        // 0-based visual row -> 0-based line.
-        let line_of_row = |row: usize| -> usize {
-            let mut line = row;
-            for &(a, b) in &hidden {
-                if a > line { break; }
-                line += b + 1 - a;
-            }
-            line
-        };
+        let visual_rows = rows.total();
+        // 0-based line -> first visual row (a hidden line maps to its header's row), and back.
+        let row_of = |line: usize| -> usize { rows.row_of_line(line) };
+        let line_of_row = |row: usize| -> usize { rows.line_at_row(row).0 };
 
         // Several cursors: keys go to every cursor (before the suggestion list, Tab handling and the TextEdit).
         let focused = ui.memory(|m| m.has_focus(view));
         let multi = has_extra_cursors(ui.ctx(), view, &d.text);
         if multi && focused && is_focused && self.palette.is_none() {
-            let first_line = load_cursors(ui.ctx(), view, &d.text).sels.iter().map(|s| s.start()).min().map(|c| edit_ops::line_col(&d.text, c).0).unwrap_or(1);
-            if multi_cursor_keys(ui.ctx(), view, &mut d.text, &unit) {
+            let first_line = load_cursors(ui.ctx(), view, &d.text).sels.iter().map(|s| s.start()).min().map(|c| d.lines.line_of_char(c) + 1).unwrap_or(1);
+            if multi_cursor_keys(ui.ctx(), view, d, &unit) {
                 d.last_edit = ui.input(|i| i.time);
-                d.folds.shift(first_line.saturating_sub(1), d.text.split('\n').count());
+                d.folds.shift(first_line.saturating_sub(1), d.lines.count());
                 self.completion = None;
             }
         }
@@ -3748,7 +3768,7 @@ impl App {
             if tab || shift_tab {
                 let sel = TextEditStateExt::selection(ui.ctx(), view);
                 let e = if tab { edit_ops::indent(&d.text, sel, &unit) } else { edit_ops::outdent(&d.text, sel, &unit) };
-                d.text = e.text;
+                d.set_text(e.text);
                 let mut st = egui::text_edit::TextEditState::load(ui.ctx(), view).unwrap_or_default();
                 st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(e.sel.0), CCursor::new(e.sel.1))));
                 st.store(ui.ctx(), view);
@@ -3763,7 +3783,7 @@ impl App {
         }
         let marks: Vec<Option<LineMark>> = match &d.head {
             Some(Some(head)) if d.text.len() < 2_000_000 => {
-                let h = { use std::hash::{Hash, Hasher}; let mut s = std::collections::hash_map::DefaultHasher::new(); d.text.hash(&mut s); s.finish() };
+                let h = d.lines.rev();
                 if d.marks.0 != h {
                     d.marks = (h, git::line_marks(head, &d.text));
                 }
@@ -3785,7 +3805,8 @@ impl App {
         };
         let prev_len = d.text.len();
         // Files with breakpoints keep the text from before this frame's edit, to move them with it.
-        let before_edit = if bps.is_empty() || ui.input(|i| i.events.is_empty()) { None } else { Some(d.text.clone()) };
+        let editing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Ime(_))));
+        let before_edit = if bps.is_empty() || !editing { None } else { Some(d.text.clone()) };
         let mut scroll = ScrollArea::both().id_salt(view.with("scroll")).auto_shrink(false);
         if let Some(line) = scroll_to {
             let visible = ui.available_height();
@@ -3802,10 +3823,6 @@ impl App {
 
         // Minimap strip on the right. It reacts to input before the editor is shown,
         // using last frame's scroll geometry, so a drag moves the view in the same frame.
-        let full = ui.available_rect_before_wrap();
-        let show_minimap = settings.minimap && full.width() > 480.0;
-        let mm_rect = egui::Rect::from_min_max(egui::pos2(full.right() - crate::minimap::WIDTH, full.top()), full.right_bottom() - Vec2::new(8.0, 0.0));
-        let editor_rect = if show_minimap { full.with_max_x(mm_rect.left()) } else { full };
         let geom_id = view.with("mm_geom");
         let mm = d.minimap.entry(gid).or_default();
         if show_minimap {
@@ -3819,10 +3836,6 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 // Gutter with line numbers
-                let digits = line_count.to_string().len().max(3);
-                let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
-                // 18 px on the left for breakpoints.
-                let gutter_w = digits as f32 * char_w + 60.0;
                 let (gutter_rect, gutter_resp) = ui.allocate_exact_size(Vec2::new(gutter_w, visual_rows as f32 * row_h + 4.0), Sense::click());
                 let clip = ui.clip_rect();
                 let first = (((clip.top() - gutter_rect.top()) / row_h).floor().max(0.0)) as usize;
@@ -3877,7 +3890,7 @@ impl App {
                                 d.folds.folded.insert(r.start);
                                 // Move a cursor that would end up hidden onto the header.
                                 if cursor_line > r.start + 1 && cursor_line <= r.end + 1 {
-                                    let at = edit_ops::line_start_char(&d.text, r.start + 1);
+                                    let at = d.lines.line_start(r.start);
                                     d.jump = Some((at, at));
                                 }
                             }
@@ -3887,11 +3900,13 @@ impl App {
                 let show_chevrons = gutter_resp.hovered();
                 let text_left = gutter_rect.right();
                 // Current line highlight across the editor width
-                if !settings.word_wrap {
-                    let y = gutter_rect.top() + 2.0 + row_of(cursor_line.saturating_sub(1)) as f32 * row_h;
-                    let r = egui::Rect::from_min_size(egui::pos2(clip.left(), y), Vec2::new(clip.width() + 10_000.0, row_h));
+                {
+                    let l = cursor_line.saturating_sub(1);
+                    let y = gutter_rect.top() + 2.0 + row_of(l) as f32 * row_h;
+                    let h = rows.rows_of_line(l).max(1) as f32 * row_h;
+                    let r = egui::Rect::from_min_size(egui::pos2(clip.left(), y), Vec2::new(clip.width() + 10_000.0, h));
                     ui.painter().rect_filled(r, 0.0, line_hl);
-                    ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(gutter_rect.left() + 6.0, y + 3.0), Vec2::new(3.0, row_h - 6.0)), 1.5, accent);
+                    ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(gutter_rect.left() + 6.0, y + 3.0), Vec2::new(3.0, h - 6.0)), 1.5, accent);
                 }
                 // The line the debugger is paused on: a yellow band (green for a caller's frame).
                 if let Some((line, top)) = stop_at {
@@ -3900,16 +3915,27 @@ impl App {
                     let r = egui::Rect::from_min_size(egui::pos2(clip.left(), y), Vec2::new(clip.width() + 10_000.0, row_h));
                     ui.painter().rect_filled(r, 0.0, c.gamma_multiply(0.16));
                 }
-                if !settings.word_wrap {
-                    let mut ln = line_of_row(first);
-                    let mut spans = hidden.iter().peekable();
+                {
                     for row in first..last {
-                        // Skip over hidden lines.
-                        while let Some(&&(a, b)) = spans.peek() {
-                            if b < ln { spans.next(); } else if a <= ln { ln = b + 1; spans.next(); } else { break; }
-                        }
+                        let (ln, sub) = rows.line_at_row(row);
                         if ln >= line_count { break; }
                         let y = gutter_rect.top() + 2.0 + row as f32 * row_h;
+                        if let Some(Some(m)) = marks.get(ln) {
+                            let x = gutter_rect.right() - 7.0;
+                            match m {
+                                LineMark::Added => { ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(3.0, row_h)), 1.0, kind_color(Kind::Added)); }
+                                LineMark::Modified => { ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(3.0, row_h)), 1.0, kind_color(Kind::Modified)); }
+                                LineMark::DeletedAbove if sub == 0 => {
+                                    let c = kind_color(Kind::Deleted);
+                                    ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(x - 1.0, y - 4.0), egui::pos2(x + 5.0, y), egui::pos2(x - 1.0, y + 4.0)], c, egui::Stroke::NONE));
+                                }
+                                LineMark::DeletedAbove => {}
+                            }
+                        }
+                        // Wrapped continuation rows have no number.
+                        if sub != 0 {
+                            continue;
+                        }
                         let color = match diag_lines.get(&(ln as u32)) {
                             Some(sev) => severity_color(*sev),
                             None if ln + 1 == cursor_line => accent,
@@ -3963,66 +3989,38 @@ impl App {
                                 ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.6, col)));
                             }
                         }
-                        if let Some(Some(m)) = marks.get(ln) {
-                            let x = gutter_rect.right() - 7.0;
-                            match m {
-                                LineMark::Added => { ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(3.0, row_h)), 1.0, kind_color(Kind::Added)); }
-                                LineMark::Modified => { ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(3.0, row_h)), 1.0, kind_color(Kind::Modified)); }
-                                LineMark::DeletedAbove => {
-                                    let c = kind_color(Kind::Deleted);
-                                    ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(x - 1.0, y - 4.0), egui::pos2(x + 5.0, y), egui::pos2(x - 1.0, y + 4.0)], c, egui::Stroke::NONE));
-                                }
-                            }
-                        }
-                        ln += 1;
                     }
                 }
                 let _ = text_left;
-                let syntax = d.syntax.clone();
-                let theme_name = settings.theme.clone();
-                let wrap = settings.word_wrap;
-                // Each pane's view keeps its own undo history, so the limit is tracked per view.
-                let view_limit = ui.ctx().data(|m| m.get_temp::<usize>(view.with("undo-limit"))).unwrap_or(0);
-                if view_limit == 0 || undo_limit_for(d.text.len()) * 2 < view_limit {
-                    // Set (or shrink, if the file grew a lot) the undo depth before egui records history.
-                    let limit = undo_limit_for(d.text.len());
-                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), view).unwrap_or_default();
-                    let mut undo_settings = egui::util::undoer::Settings::default();
-                    undo_settings.max_undos = limit;
-                    st.set_undoer(egui::util::undoer::Undoer::with_settings(undo_settings));
-                    st.store(ui.ctx(), view);
-                    ui.ctx().data_mut(|m| m.insert_temp(view.with("undo-limit"), limit));
-                }
-                let cache = &mut d.hl;
-                let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let mut job = hl.layout(cache, &syntax, &theme_name, buf.as_str(), font.clone(), if wrap { wrap_width } else { f32::INFINITY });
-                    hide_folded_lines(&mut job, &hidden);
-                    ui.fonts_mut(|f| f.layout_job(job))
-                };
                 if vim_block {
                     // Vim's normal and visual modes draw a block cursor instead.
                     ui.visuals_mut().text_cursor.stroke.color = Color32::TRANSPARENT;
                 }
                 // Extra selections are painted behind the text, in this slot.
                 let sel_slot = ui.painter().add(egui::Shape::Noop);
-                let output = TextEdit::multiline(&mut d.text)
-                    .id(view)
-                    .code_editor()
-                    .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::symmetric(0, 2))
-                    .desired_width(if wrap { ui.available_width() } else { f32::INFINITY })
-                    .desired_rows(1)
-                    // While a column is dragged out the TextEdit must not drag-select on its own.
-                    .interactive(col_anchor.is_none())
+                let mut buf = code_view::Buf { text: &mut d.text, lines: &mut d.lines, history: &mut d.history };
+                let view_ui = code_view::View {
+                    id: view,
+                    font: font.clone(),
+                    row_h,
+                    rows: &rows,
+                    hl,
+                    hl_cache: &mut d.hl,
+                    syntax: &d.syntax,
+                    theme: &settings.theme,
+                    fg,
+                    // While a column is dragged out the view must not drag-select on its own.
+                    interactive: col_anchor.is_none(),
                     // Escape belongs to the editor while there are extra cursors (it removes them), and to Vim.
-                    .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: multi || settings.vim_mode })
-                    .layouter(&mut layouter)
-                    .show(ui);
+                    keep_escape: multi || settings.vim_mode,
+                };
+                let w = ui.available_width();
+                let output = view_ui.show(ui, &mut buf, w);
                 let ctx = ui.ctx().clone();
-                ctx.data_mut(|m| m.insert_temp(view.with("text-geom"), (output.response.rect, output.galley_pos)));
+                ctx.data_mut(|m| m.insert_temp(view.with("text-geom"), (output.response.rect, output.origin())));
                 let over_text = pointer.is_some_and(|pt| output.response.rect.contains(pt) && ui.clip_rect().contains(pt));
                 if let (Some(anchor), Some(pt)) = (col_anchor, pointer) {
-                    let cur = column_cursors(&output.galley, &d.text, anchor, pt - output.galley_pos);
+                    let cur = column_cursors(&output, &d.lines, &d.text, &rows, anchor, pt - output.origin());
                     store_cursors(&ctx, view, &d.text, cur, true);
                     ctx.memory_mut(|m| m.request_focus(view));
                     col_focus = true;
@@ -4045,11 +4043,11 @@ impl App {
                 }
                 if has_extra_cursors(&ctx, view, &d.text) || col_anchor.is_some() {
                     let cur = load_cursors(&ctx, view, &d.text);
-                    paint_cursors(ui, sel_slot, &output.galley, output.galley_pos, &d.text, &cur, col_anchor.is_some());
+                    paint_cursors(ui, sel_slot, &output, &d.lines, &d.text, &rows, &cur, col_anchor.is_some());
                 }
                 if vim_moved {
-                    if let Some(r) = output.cursor_range {
-                        let at = output.galley.pos_from_cursor(r.primary).translate(output.galley_pos.to_vec2());
+                    if let Some((_, c)) = output.cursor {
+                        let at = output.char_rect(&d.lines, &d.text, &rows, c);
                         ui.scroll_to_rect(at.expand2(Vec2::new(char_w * 4.0, row_h * 2.0)), None);
                     }
                 }
@@ -4064,22 +4062,28 @@ impl App {
             let max_offset = (out.content_size.y - view_h).max(0.0);
             ui.ctx().data_mut(|m| m.insert_temp(geom_id, (view_h, max_offset)));
             let mm = d.minimap.entry(gid).or_default();
-            mm.set_galley(&out.inner.galley, out.inner.galley_pos.y - out.inner_rect.top() + offset);
+            let origin_y = out.inner.origin().y - out.inner_rect.top() + offset;
+            let tops_key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (d.lines.rev(), &hidden, wrap_cols, origin_y.to_bits(), row_h.to_bits()).hash(&mut h); h.finish() };
+            mm.set_tops(tops_key, |tops| {
+                tops.reserve(line_count + 1);
+                rows.each_line_row(line_count, |r| tops.push(origin_y + r as f32 * row_h));
+                tops.push(origin_y + visual_rows as f32 * row_h);
+            });
             match (&find_q, panel_hits) {
-                (Some((q, case)), _) => mm.update_hits(&d.text, d.hl.version(), q, *case),
+                (Some((q, case)), _) => mm.update_hits(&d.text, d.lines.rev(), q, *case),
                 (None, Some(h)) => mm.set_hits(h.into_iter()),
                 (None, None) => mm.set_hits(std::iter::empty()),
             }
             let overlay = crate::minimap::Overlay { marks: &marks, cursor_line, accent, fg, hit: hit_color, tab_size: settings.tab_size };
-            crate::minimap::paint(ui, mm_rect, view.with("minimap"), mm, &d.text, &d.hl, offset, view_h, max_offset, &overlay);
+            crate::minimap::paint(ui, mm_rect, view.with("minimap"), mm, &d.text, &d.lines, &d.hl, offset, view_h, max_offset, &overlay);
         }
         let viewport = out.inner_rect;
         let te = out.inner;
         if te.response.changed() {
             d.last_edit = ui.input(|i| i.time);
             // Keep folds on their lines when lines come and go.
-            let new_line = te.cursor_range.map(|r| edit_ops::line_col(&d.text, r.primary.index.0).0).unwrap_or(cursor_line);
-            let lines_now = d.text.split('\n').count();
+            let new_line = te.cursor.map(|c| d.lines.line_of_char(c.1) + 1).unwrap_or(cursor_line);
+            let lines_now = d.lines.count();
             d.folds.shift(cursor_line.min(new_line).saturating_sub(1), lines_now);
             if d.outline.lines != 0 && d.outline.lines != lines_now {
                 outline::shift(&mut d.outline.symbols, cursor_line.min(new_line).saturating_sub(1), lines_now as isize - d.outline.lines as isize);
@@ -4089,31 +4093,26 @@ impl App {
                 self.debug.shift_for_edit(p, old, &d.text);
             }
             // Auto-indent after Enter
-            if let Some(r) = te.cursor_range {
-                let c = r.primary.index.0;
-                if d.text.len() == prev_len + 1 {
+            if let Some((_, c)) = te.cursor {
+                if d.text.len() == prev_len + 1 && c > 0 && d.text.as_bytes().get(d.lines.char_to_byte(&d.text, c - 1)) == Some(&b'\n') {
                     if let Some(e) = edit_ops::auto_indent(&d.text, c, &unit) {
-                        d.text = e.text;
-                        let mut st = te.state.clone();
-                        st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(e.sel.0))));
-                        st.store(ui.ctx(), view);
+                        d.set_text(e.text);
+                        d.history.join_last();
+                        code_view::store_sel(ui.ctx(), view, (e.sel.0, e.sel.0));
                     }
                 }
             }
         }
-        let mut cursor = te.cursor_range.map(|r| edit_ops::line_col(&d.text, r.primary.index.0));
-        if let (Some(r), Some(c)) = (te.cursor_range, cursor) {
+        let line_col1 = |d: &Doc, c: usize| { let (l, col) = d.lines.line_col(c); (l + 1, col + 1) };
+        let mut cursor = te.cursor.map(|c| line_col1(d, c.1));
+        if let (Some((secondary, _)), Some(c)) = (te.cursor, cursor) {
             // The cursor stepped into a folded region (arrow keys): hop over it.
             let line = c.0 - 1;
             if let Some(&(a, b)) = hidden.iter().find(|(a, b)| *a <= line && line <= *b) {
-                let target_line = if cursor_line.saturating_sub(1) < a && b + 1 < line_count { b + 1 } else { a - 1 };
-                let ls = edit_ops::line_start_char(&d.text, target_line + 1);
-                let len = d.text.split('\n').nth(target_line).map(|l| l.chars().count()).unwrap_or(0);
-                let at = ls + (c.1 - 1).min(len);
-                let mut st = te.state.clone();
-                st.cursor.set_char_range(Some(CCursorRange::two(r.secondary, CCursor::new(at))));
-                st.store(ui.ctx(), view);
-                cursor = Some(edit_ops::line_col(&d.text, at));
+                let target_line = if cursor_line.saturating_sub(1) < a && b + 1 < line_count { b + 1 } else { a.saturating_sub(1) };
+                let at = d.lines.line_start(target_line) + (c.1 - 1).min(d.lines.line_chars(target_line));
+                code_view::store_sel(ui.ctx(), view, (secondary, at));
+                cursor = Some(line_col1(d, at));
                 ui.ctx().request_repaint();
             }
         }
@@ -4127,9 +4126,8 @@ impl App {
                 if hidden.iter().any(|&(a, b)| a <= r.start && r.start <= b) {
                     continue;
                 }
-                let end_char = edit_ops::line_start_char(&d.text, r.start + 1) + d.text.split('\n').nth(r.start).map(|l| l.chars().count()).unwrap_or(0);
-                let pos = te.galley.pos_from_cursor(CCursor::new(end_char));
-                let at = te.galley_pos + pos.min.to_vec2();
+                let end_char = d.lines.line_start(r.start) + d.lines.line_chars(r.start);
+                let at = te.char_rect(&d.lines, &d.text, &rows, end_char).min;
                 if at.y + row_h > clip.bottom() || at.y < clip.top() {
                     continue;
                 }
@@ -4161,11 +4159,11 @@ impl App {
         }
 
         // ---- Language server: sync, suggestions, squiggles, hover
-        let cursor_now = te.cursor_range.map(|r| r.primary.index.0);
+        let cursor_now = te.cursor.map(|c| c.1);
         let mut want_completion: Option<(usize, Option<char>)> = None;
         if settings.lsp {
             if let Some(p) = &path {
-                self.lsp.sync(p, &d.syntax, &d.text, text_hash(&d.text), ws_root.as_deref());
+                self.lsp.sync(p, &d.syntax, &d.text, d.lines.rev(), ws_root.as_deref());
             }
         }
         let attached = path.as_ref().map(|p| self.lsp.attached(p)).unwrap_or(false);
@@ -4175,7 +4173,7 @@ impl App {
         };
         if let Some(c) = cursor_now {
             if te.response.changed() && (attached || has_snippets) {
-                let typed = if d.text.len() > prev_len && c > 0 { d.text.chars().nth(c - 1) } else { None };
+                let typed = if d.text.len() > prev_len && c > 0 { d.text[d.lines.char_to_byte(&d.text, c - 1)..].chars().next() } else { None };
                 let open = self.completion.as_ref().filter(|cp| cp.doc == view);
                 let triggers: &[char] = match &path { Some(p) if attached => self.lsp.trigger_chars(p), _ => &[] };
                 match typed {
@@ -4195,7 +4193,7 @@ impl App {
         if let Some(cp) = self.completion.as_mut().filter(|cp| cp.doc == view) {
             match cursor_now {
                 Some(c) if c >= cp.anchor => {
-                    let prefix: String = d.text.chars().skip(cp.anchor).take(c - cp.anchor).collect();
+                    let prefix: String = d.text[d.lines.char_to_byte(&d.text, cp.anchor)..d.lines.char_to_byte(&d.text, c)].to_string();
                     if !prefix.chars().all(is_ident) {
                         close = true;
                     } else if cp.prefix.as_deref() != Some(prefix.as_str()) && !cp.waiting {
@@ -4211,15 +4209,12 @@ impl App {
             self.completion = None;
         }
 
-        let galley = te.galley.clone();
-        let gpos = te.galley_pos;
-        let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         let painter = ui.painter_at(viewport);
         // Vim's block cursor
         if vim_block && is_focused && te.response.has_focus() {
-            if let Some(c) = te.cursor_range.and_then(|r| self.vim.block_cursor(r.primary.index.0)) {
-                let at = galley.pos_from_cursor(CCursor::new(c)).translate(gpos.to_vec2());
-                let w = d.text.chars().nth(c).filter(|ch| *ch != '\n').map(|ch| ui.fonts_mut(|f| f.glyph_width(&font, ch))).unwrap_or(char_w).max(char_w * 0.6);
+            if let Some(c) = te.cursor.and_then(|r| self.vim.block_cursor(r.1)) {
+                let at = te.char_rect(&d.lines, &d.text, &rows, c);
+                let w = d.text[d.lines.char_to_byte(&d.text, c)..].chars().next().filter(|ch| *ch != '\n').map(|ch| ui.fonts_mut(|f| f.glyph_width(&font, ch))).unwrap_or(char_w).max(char_w * 0.6);
                 let r = egui::Rect::from_min_size(at.min, Vec2::new(w, at.height().max(row_h * 0.9)));
                 painter.rect_filled(r, 1.5, accent.gamma_multiply(0.55));
             }
@@ -4228,7 +4223,7 @@ impl App {
         let diags: Vec<lsp::Diag> = path.as_ref().and_then(|p| self.lsp.diags.get(p)).cloned().unwrap_or_default();
         let enc = path.as_ref().map(|p| self.lsp.encoding(p)).unwrap_or(lsp::Enc::Utf16);
         let li = if diags.is_empty() { None } else { Some(lsp::LineIndex::new(&d.text)) };
-        let total_chars = if diags.is_empty() { 0 } else { d.text.chars().count() };
+        let total_chars = d.lines.total_chars();
         let diag_span = |dg: &lsp::Diag| -> (usize, usize) {
             let li = li.as_ref().unwrap();
             let s = li.to_char(&d.text, dg.range.0, enc);
@@ -4239,14 +4234,17 @@ impl App {
         order.sort_by_key(|dg| std::cmp::Reverse(dg.severity));
         for dg in order {
             let (s, e) = diag_span(dg);
-            let a = galley.pos_from_cursor(CCursor::new(s)).translate(gpos.to_vec2());
-            // Folded lines have no height: no squiggle for them.
-            if a.bottom() < viewport.top() || a.top() > viewport.bottom() || a.height() < 1.0 {
+            // Folded lines are not shown: no squiggle for them.
+            if rows.rows_of_line(d.lines.line_of_char(s)) == 0 {
+                continue;
+            }
+            let a = te.char_rect(&d.lines, &d.text, &rows, s);
+            if a.bottom() < viewport.top() || a.top() > viewport.bottom() {
                 continue;
             }
             let mut x1 = a.left() + char_w;
             if e > s {
-                let b = galley.pos_from_cursor(CCursor::new(e)).translate(gpos.to_vec2());
+                let b = te.char_rect(&d.lines, &d.text, &rows, e);
                 if (b.top() - a.top()).abs() < 1.0 {
                     x1 = b.left().max(x1);
                 }
@@ -4259,19 +4257,18 @@ impl App {
         let pointer = ui.input(|inp| inp.pointer.hover_pos());
         let typing = ui.input(|inp| inp.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))));
         let hovered_char = pointer.filter(|pt| viewport.contains(*pt) && te.response.hovered() && !typing).and_then(|pt| {
-            let rel = pt - gpos;
-            let cc = galley.cursor_from_pos(rel);
-            let r = galley.pos_from_cursor(cc);
-            if rel.y < r.top() - 1.0 || rel.y > r.bottom() + 1.0 {
-                return None;
-            }
-            let idx = if rel.x < r.left() { cc.index.0.saturating_sub(1) } else { cc.index.0 };
-            let ch = d.text.chars().nth(idx)?;
+            let idx = te.char_at(&d.lines, pt)?;
+            let ch = d.text[d.lines.char_to_byte(&d.text, idx)..].chars().next()?;
             (!ch.is_whitespace()).then_some(idx)
         });
         match hovered_char {
             Some(h) => {
-                let start = if d.text.chars().nth(h).map(is_ident).unwrap_or(false) { word_start(&d.text, h + 1) } else { h };
+                let start = {
+                    // Start of the identifier under the pointer, looking back within its line.
+                    let (l, col) = d.lines.line_col(h);
+                    let before: Vec<char> = d.lines.line(&d.text, l).chars().take(col + 1).collect();
+                    if before.last().copied().is_some_and(is_ident) { h - before.iter().rev().skip(1).take_while(|c| is_ident(**c)).count() } else { h }
+                };
                 if self.hover.doc != Some(view) || self.hover.at != start {
                     self.hover = HoverState { doc: Some(view), at: start, req: h, since: now, requested: false, text: None };
                 }
@@ -4322,7 +4319,7 @@ impl App {
         // The suggestion list, under the start of the word
         let mut clicked = None;
         if let Some(cp) = self.completion.as_mut().filter(|cp| cp.doc == view && !cp.shown.is_empty()) {
-            let a = galley.pos_from_cursor(CCursor::new(cp.anchor)).translate(gpos.to_vec2());
+            let a = te.char_rect(&d.lines, &d.text, &rows, cp.anchor);
             let item_font = FontId::monospace((settings.font_size - 1.0).max(10.0));
             egui::Area::new(view.with("completion")).order(egui::Order::Foreground).fixed_pos(egui::pos2(a.left() - 30.0, a.bottom() + 3.0)).show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(4.0).corner_radius(10.0).show(ui, |ui| {
@@ -4382,7 +4379,7 @@ impl App {
         // The rename box (F2), under the symbol
         let mut rename_done: Option<Option<String>> = None;
         if let Some(rb) = self.rename.as_mut().filter(|r| r.view == view && !r.waiting) {
-            let a = galley.pos_from_cursor(CCursor::new(rb.start)).translate(gpos.to_vec2());
+            let a = te.char_rect(&d.lines, &d.text, &rows, rb.start);
             let fid = view.with("rename-input");
             egui::Area::new(view.with("rename")).order(egui::Order::Foreground).fixed_pos(egui::pos2(a.left() - 8.0, a.bottom() + 3.0)).show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(8.0).corner_radius(10.0).show(ui, |ui| {
@@ -4408,7 +4405,7 @@ impl App {
         if let Some(done) = rename_done {
             let rb = self.rename.take().unwrap();
             if let (Some(name), Some(p)) = (done, &path) {
-                if !name.is_empty() && name != rb.original && !self.lsp.rename(p, &d.text, text_hash(&d.text), rb.at, &name) {
+                if !name.is_empty() && name != rb.original && !self.lsp.rename(p, &d.text, d.hash(), rb.at, &name) {
                     self.toast = Some(("The language server stopped; rename didn't run".into(), 0.0));
                 }
             }
@@ -4534,7 +4531,7 @@ impl App {
                 let Some(pf) = self.formatting.take_if(|f| f.path == path && f.hash == hash) else { return };
                 let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&path)) else { return };
                 // Edits only fit the text they were computed for.
-                let current = text_hash(&self.docs[i].text) == hash;
+                let current = self.docs[i].hash() == hash;
                 let changed = if current && error.is_none() { self.apply_lsp_edits(i, &edits, enc, ctx) } else { false };
                 if pf.then_save {
                     if self.save(i, false) {
@@ -4580,7 +4577,7 @@ impl App {
             lsp::Event::Symbols { path, key, mut symbols, enc } => {
                 let Some(d) = self.docs.iter_mut().find(|d| d.path.as_deref() == Some(path.as_path())) else { return };
                 // Files with a grammar use Tree-sitter's symbols (fresher, no server round trip).
-                if outline::has_local_symbols(Lang::detect(d.path.as_deref(), &d.syntax), d.path.as_deref(), &d.syntax) || hash_text(&d.text) != key {
+                if outline::has_local_symbols(Lang::detect(d.path.as_deref(), &d.syntax), d.path.as_deref(), &d.syntax) || d.lines.rev() != key {
                     return;
                 }
                 let idx = lsp::LineIndex::new(&d.text);
@@ -4601,7 +4598,7 @@ impl App {
     fn start_format(&mut self, i: usize, then_save: bool, ctx: &egui::Context) -> bool {
         let d = &self.docs[i];
         let Some(path) = d.path.clone() else { return false };
-        let hash = text_hash(&d.text);
+        let hash = d.hash();
         if !self.lsp.format(&path, &d.text, hash, self.settings.tab_size, self.settings.insert_spaces) {
             return false;
         }
@@ -4650,7 +4647,7 @@ impl App {
             let (a, b) = (map(a), map(b));
             d.jump = Some((a, b));
         }
-        d.text = new;
+        d.set_text(new);
         d.last_edit = ctx.input(|inp| inp.time);
         self.completion = None;
         true
@@ -4676,7 +4673,7 @@ impl App {
         let start = word_start(&d.text, at.min(chars.len()));
         let end = (at..chars.len()).find(|&k| !is_ident(chars[k])).unwrap_or(chars.len());
         let word: String = chars[start..end.max(start)].iter().collect();
-        let hash = text_hash(&d.text);
+        let hash = d.hash();
         let waiting = self.lsp.prepare_rename(&path, &d.text, hash, at);
         if !waiting && word.is_empty() {
             self.notify("Put the cursor on a symbol to rename it");
@@ -5066,7 +5063,7 @@ impl App {
                                     self.close_doc(i, true);
                                 } else if let Ok(t) = rfs::read_to_string(&p) {
                                     self.docs[i].saved = Saved::of(&t);
-                                    self.docs[i].text = t;
+                                    self.docs[i].set_text(t);
                                 }
                             }
                             if let Some(ws) = &mut self.ws {
@@ -5234,68 +5231,6 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn hash_text(s: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish().max(1)
-}
-
-/// Make the hidden lines of folded regions take no space: zero line height and
-/// transparent text, so the TextEdit keeps the whole buffer but shows only the rest.
-fn hide_folded_lines(job: &mut egui::text::LayoutJob, hidden: &[(usize, usize)]) {
-    if hidden.is_empty() {
-        return;
-    }
-    let text = &job.text;
-    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
-    // Byte ranges, from the start of the first hidden line through the newline ending the last.
-    let spans: Vec<(usize, usize)> = hidden
-        .iter()
-        .filter(|(a, _)| *a < starts.len())
-        .map(|&(a, b)| (starts[a], starts.get(b + 1).copied().unwrap_or(text.len())))
-        .filter(|(a, b)| a < b)
-        .collect();
-    if spans.is_empty() {
-        return;
-    }
-    let mut out = Vec::with_capacity(job.sections.len() + spans.len() * 2);
-    for sec in std::mem::take(&mut job.sections) {
-        let (mut a, b) = (sec.byte_range.start.0, sec.byte_range.end.0);
-        let first = spans.partition_point(|s| s.1 <= a);
-        for &(ha, hb) in &spans[first..] {
-            if ha >= b {
-                break;
-            }
-            if a < ha {
-                let mut s = sec.clone();
-                s.byte_range = egui::text::ByteIndex(a)..egui::text::ByteIndex(ha);
-                out.push(s);
-                a = ha;
-            }
-            let end = hb.min(b);
-            if a < end {
-                let mut s = sec.clone();
-                s.byte_range = egui::text::ByteIndex(a)..egui::text::ByteIndex(end);
-                s.leading_space = 0.0;
-                s.format.line_height = Some(0.0);
-                s.format.color = Color32::TRANSPARENT;
-                s.format.background = Color32::TRANSPARENT;
-                s.format.underline = egui::Stroke::NONE;
-                s.format.strikethrough = egui::Stroke::NONE;
-                out.push(s);
-                a = end;
-            }
-        }
-        if a < b {
-            let mut s = sec;
-            s.byte_range = egui::text::ByteIndex(a)..egui::text::ByteIndex(b);
-            out.push(s);
-        }
-    }
-    job.sections = out;
-}
-
 /// The Vim key for a key press, or None to leave it to the text widget (and the app's shortcuts).
 /// Insert mode only takes Esc; printable keys arrive as text events.
 fn vim_key(key: Key, m: Modifiers, insert: bool, completing: bool) -> Option<vim::VKey> {
@@ -5400,11 +5335,11 @@ fn clear_cursors(ctx: &egui::Context, view: Id) {
 /// Keyboard input for a view with several cursors. Typing, deleting, caret movement and
 /// the clipboard are taken out of egui's queue (so the TextEdit never sees them) and
 /// applied at every cursor. Returns true when the text changed.
-fn multi_cursor_keys(ctx: &egui::Context, view: Id, text: &mut String, unit: &str) -> bool {
+fn multi_cursor_keys(ctx: &egui::Context, view: Id, d: &mut Doc, unit: &str) -> bool {
     use egui::Event;
     use multi_cursor::{Motion, Reach};
     let mac = cfg!(target_os = "macos");
-    let mut cur = load_cursors(ctx, view, text);
+    let mut cur = load_cursors(ctx, view, &d.text);
     if cur.len() < 2 {
         return false;
     }
@@ -5432,14 +5367,14 @@ fn multi_cursor_keys(ctx: &egui::Context, view: Id, text: &mut String, unit: &st
         let edit: Option<(String, Cursors)> = match e {
             Event::Text(t) if t != "
 " && t != "
-" => Some(multi_cursor::insert(text, &cur, &t)),
-            Event::Paste(t) => Some(multi_cursor::paste(text, &cur, &t)),
+" => Some(multi_cursor::insert(&d.text, &cur, &t)),
+            Event::Paste(t) => Some(multi_cursor::paste(&d.text, &cur, &t)),
             Event::Copy => {
-                ctx.copy_text(multi_cursor::copy(text, &cur));
+                ctx.copy_text(multi_cursor::copy(&d.text, &cur));
                 None
             }
             Event::Cut => {
-                let (t, c, clip) = multi_cursor::cut(text, &cur);
+                let (t, c, clip) = multi_cursor::cut(&d.text, &cur);
                 ctx.copy_text(clip);
                 Some((t, c))
             }
@@ -5454,12 +5389,12 @@ fn multi_cursor_keys(ctx: &egui::Context, view: Id, text: &mut String, unit: &st
                         ctx.memory_mut(|mem| mem.request_focus(view));
                         None
                     }
-                    Key::Enter => Some(multi_cursor::newline(text, &cur, unit)),
-                    Key::Tab if m.shift => Some(multi_cursor::outdent(text, &cur, unit)),
-                    Key::Tab => Some(multi_cursor::indent(text, &cur, unit)),
+                    Key::Enter => Some(multi_cursor::newline(&d.text, &cur, unit)),
+                    Key::Tab if m.shift => Some(multi_cursor::outdent(&d.text, &cur, unit)),
+                    Key::Tab => Some(multi_cursor::indent(&d.text, &cur, unit)),
                     Key::Backspace | Key::Delete => {
                         let reach = if edge { Reach::Line } else if word { Reach::Word } else { Reach::Char };
-                        Some(multi_cursor::delete(text, &cur, key == Key::Delete, reach))
+                        Some(multi_cursor::delete(&d.text, &cur, key == Key::Delete, reach))
                     }
                     _ => {
                         let motion = match key {
@@ -5478,7 +5413,7 @@ fn multi_cursor_keys(ctx: &egui::Context, view: Id, text: &mut String, unit: &st
                             Key::Home => Motion::Home,
                             _ => Motion::End,
                         };
-                        cur = multi_cursor::move_all(text, &cur, motion, m.shift);
+                        cur = multi_cursor::move_all(&d.text, &cur, motion, m.shift);
                         None
                     }
                 }
@@ -5486,60 +5421,62 @@ fn multi_cursor_keys(ctx: &egui::Context, view: Id, text: &mut String, unit: &st
             _ => None,
         };
         if let Some((t, c)) = edit {
-            if t != *text {
-                *text = t;
+            if t != d.text {
+                d.history.seal();
+                d.set_text(t);
                 changed = true;
             }
             cur = c;
         }
     }
-    store_cursors(ctx, view, text, cur, true);
+    store_cursors(ctx, view, &d.text, cur, true);
     changed
 }
 
-/// Shift+Alt+drag: one selection per line between `a` and `b` (galley coordinates), spanning
-/// the same horizontal stretch on every line. Lines too short to reach it are skipped.
-fn column_cursors(galley: &egui::Galley, text: &str, a: Vec2, b: Vec2) -> Cursors {
-    let chars: Vec<char> = text.chars().collect();
-    let lines = multi_cursor::Lines::new(&chars);
-    let la = lines.line_of(galley.cursor_from_pos(a).index.0.min(chars.len()));
-    let lb = lines.line_of(galley.cursor_from_pos(b).index.0.min(chars.len()));
+/// Shift+Alt+drag: one selection per line between `a` and `b` (offsets from the text
+/// origin), spanning the same horizontal stretch on every line. Lines too short to reach
+/// it are skipped.
+fn column_cursors(view: &code_view::Output, lines: &code_view::Lines, text: &str, rows: &code_view::RowMap, a: Vec2, b: Vec2) -> Cursors {
+    let o = view.origin();
+    let la = lines.line_of_char(view.pick(lines, text, rows, o + a));
+    let lb = lines.line_of_char(view.pick(lines, text, rows, o + b));
     let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
     // The line under the pointer comes last, so it is the primary cursor.
     let order: Vec<usize> = if la <= lb { (la..=lb).collect() } else { (lb..=la).rev().collect() };
     let mut sels = Vec::new();
     for l in order {
-        let (ls, le) = (lines.start(l), lines.end(l));
-        let r = galley.pos_from_cursor(CCursor::new(ls));
-        if r.height() < 1.0 {
+        if rows.rows_of_line(l) == 0 {
             continue; // folded away
         }
-        let end_x = galley.pos_from_cursor(CCursor::new(le)).left();
+        let (ls, le) = (lines.line_start(l), lines.line_start(l) + lines.line_chars(l));
+        let r = view.char_rect(lines, text, rows, ls);
+        let end_x = view.char_rect(lines, text, rows, le).left() - o.x;
         if x1 - x0 > 1.0 && end_x < x0 - 1.0 {
             continue;
         }
         let y = r.center().y;
-        let pick = |x: f32| galley.cursor_from_pos(Vec2::new(x, y)).index.0.clamp(ls, le);
+        let pick = |x: f32| view.pick(lines, text, rows, egui::pos2(o.x + x, y)).clamp(ls, le);
         sels.push(Sel::new(pick(a.x), pick(b.x)));
     }
     if sels.is_empty() {
-        return Cursors::one(Sel::caret(galley.cursor_from_pos(b).index.0.min(chars.len())));
+        return Cursors::one(Sel::caret(view.pick(lines, text, rows, o + b)));
     }
     Cursors::new(sels)
 }
 
-/// Draw the cursors egui's TextEdit doesn't know about: selections go into `slot` (behind
-/// the text), carets on top. The primary cursor is drawn by the TextEdit itself, unless
-/// `with_primary` (the TextEdit is not interactive during a column drag).
-fn paint_cursors(ui: &Ui, slot: egui::layers::ShapeIdx, galley: &egui::Galley, gpos: egui::Pos2, text: &str, cur: &Cursors, with_primary: bool) {
+/// Draw the cursors the editor view doesn't know about: selections go into `slot` (behind
+/// the text), carets on top. The primary cursor is drawn by the view itself, unless
+/// `with_primary` (the view is not interactive during a column drag).
+#[allow(clippy::too_many_arguments)]
+fn paint_cursors(ui: &Ui, slot: egui::layers::ShapeIdx, view: &code_view::Output, lines: &code_view::Lines, text: &str, rows: &code_view::RowMap, cur: &Cursors, with_primary: bool) {
     let clip = ui.clip_rect();
     let fill = ui.visuals().selection.bg_fill;
     let stroke = ui.visuals().text_cursor.stroke;
     let n = cur.len();
     let mut shapes = Vec::new();
-    let mut lines = None;
-    let pos = |c: usize| galley.pos_from_cursor(CCursor::new(c)).translate(gpos.to_vec2());
-    let visible = |r: egui::Rect| r.height() >= 1.0 && r.bottom() >= clip.top() && r.top() <= clip.bottom();
+    let pos = |c: usize| view.char_rect(lines, text, rows, c);
+    let shown = |c: usize| rows.rows_of_line(lines.line_of_char(c)) > 0;
+    let visible = |r: egui::Rect| r.bottom() >= clip.top() && r.top() <= clip.bottom();
     for (k, s) in cur.sels.iter().enumerate() {
         if k + 1 == n && !with_primary {
             continue;
@@ -5549,14 +5486,14 @@ fn paint_cursors(ui: &Ui, slot: egui::layers::ShapeIdx, galley: &egui::Galley, g
             continue;
         }
         if !s.is_empty() {
-            let lines = lines.get_or_insert_with(|| {
-                let chars: Vec<char> = text.chars().collect();
-                multi_cursor::Lines::new(&chars)
-            });
-            let (l0, l1) = (lines.line_of(s.start()), lines.line_of(s.end()));
+            let (l0, l1) = (lines.line_of_char(s.start()), lines.line_of_char(s.end()));
             for l in l0..=l1 {
-                let (x, y) = (pos(s.start().max(lines.start(l))), pos(s.end().min(lines.end(l))));
-                if !visible(x) {
+                let (ls, le) = (lines.line_start(l), lines.line_start(l) + lines.line_chars(l));
+                if rows.rows_of_line(l) == 0 {
+                    continue;
+                }
+                let (x, y) = (pos(s.start().max(ls)), pos(s.end().min(le)));
+                if !visible(x) && !visible(y) {
                     continue;
                 }
                 // A selected line break shows as a little extra width.
@@ -5564,14 +5501,17 @@ fn paint_cursors(ui: &Ui, slot: egui::layers::ShapeIdx, galley: &egui::Galley, g
                 if (x.top() - y.top()).abs() < 1.0 {
                     shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(x.min, egui::pos2(y.left() + tail, x.bottom())), 0.0, fill));
                 } else {
-                    // A wrapped line: first and last row of it.
-                    shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(x.min, egui::pos2(gpos.x + galley.rect.right(), x.bottom())), 0.0, fill));
-                    shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(gpos.x, y.top()), egui::pos2(y.left() + tail, y.bottom())), 0.0, fill));
+                    // A wrapped line: first and last row of it, and the rows between.
+                    shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(x.min, egui::pos2(clip.right(), x.bottom())), 0.0, fill));
+                    if y.top() - x.bottom() > 1.0 {
+                        shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(view.origin().x, x.bottom()), egui::pos2(clip.right(), y.top())), 0.0, fill));
+                    }
+                    shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(view.origin().x, y.top()), egui::pos2(y.left() + tail, y.bottom())), 0.0, fill));
                 }
             }
         }
         let h = pos(s.head);
-        if visible(h) {
+        if shown(s.head) && visible(h) {
             ui.painter().line_segment([egui::pos2(h.left(), h.top()), egui::pos2(h.left(), h.bottom())], stroke);
         }
     }
@@ -6109,7 +6049,7 @@ fn accept_completion(ctx: &egui::Context, d: &mut Doc, cp: &Completion, k: usize
     // `cp.doc` is the editor view (pane) the suggestions were opened in.
     let cursor = TextEditStateExt::selection(ctx, cp.doc).1;
     let (text, sel) = lsp::apply_completion(&d.text, &cp.items[k], cursor, cp.anchor, cp.enc);
-    d.text = text;
+    d.set_text(text);
     let mut st = egui::text_edit::TextEditState::load(ctx, cp.doc).unwrap_or_default();
     st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(sel.0), CCursor::new(sel.1))));
     st.store(ctx, cp.doc);

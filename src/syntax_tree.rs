@@ -16,8 +16,10 @@ use tree_sitter::{Language, Node, Parser, Tree};
 use crate::edit_ops::{byte_to_char, char_to_byte};
 use crate::outline::{self, Symbol};
 
-/// Files bigger than this are folded by indentation only.
-const MAX_PARSE_BYTES: usize = 4_000_000;
+/// Files bigger than this are folded by indentation only. A Tree-sitter parse
+/// peaks at roughly 60 bytes of memory per byte of source, which the allocator
+/// tends to keep afterwards, so multi-megabyte files skip it.
+const MAX_PARSE_BYTES: usize = 1_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Lang {

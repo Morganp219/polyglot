@@ -18,6 +18,7 @@ fn line_span(s: &str, a: usize, b: usize) -> (usize, usize) {
 }
 
 /// (line 1-based, column 1-based) of a char index.
+#[cfg(test)]
 pub fn line_col(s: &str, ci: usize) -> (usize, usize) {
     let mut line = 1;
     let mut col = 1;

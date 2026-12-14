@@ -855,6 +855,7 @@ impl Lsp {
 
     /// Keep the server's copy of a document in step. Call every frame for the visible
     /// document; it opens it (starting a server if needed) or sends changes.
+    /// `hash` is any value that changes whenever the text does (the editor passes its text revision).
     pub fn sync(&mut self, path: &Path, syntax: &str, text: &str, hash: u64, workspace: Option<&Path>) {
         // Language servers run locally and can't see files on another machine.
         if text.len() > MAX_LSP_BYTES || crate::remote::is_remote(path) {
