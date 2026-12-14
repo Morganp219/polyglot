@@ -1070,12 +1070,13 @@ impl Devices {
     pub fn stop_run(&mut self) {
         if let Some(mut r) = self.run.take() {
             let pid = r.child.id();
+            // The whole process group (`--` so a negative pid isn't read as an option).
             #[cfg(unix)]
             {
-                let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).stderr(Stdio::null()).status();
+                let _ = Command::new("kill").args(["-s", "TERM", "--", &format!("-{pid}")]).stderr(Stdio::null()).status();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(3));
-                    let _ = Command::new("kill").args(["-KILL", &format!("-{pid}")]).stderr(Stdio::null()).status();
+                    let _ = Command::new("kill").args(["-s", "KILL", "--", &format!("-{pid}")]).stderr(Stdio::null()).status();
                     let _ = r.child.wait();
                 });
             }
