@@ -23,7 +23,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 
 - `src/main.rs` — command line (`polyglot .`, `polyglot file.py`) and window setup
 - `src/app.rs` — the UI: top bar, side panels, tabs, editor, palette, modals
-- `src/highlight.rs` — language detection, incremental highlighting, and the fallback coloring for sparse grammars
+- `src/highlight.rs` — language detection, incremental and lazy highlighting (only up to the lines on screen; big files finish on a background thread), and the fallback coloring for sparse grammars
 - `assets/syntaxes/` — bundled grammars that override bat's (baked in by `build.rs`)
 - `src/syntax_tree.rs` — Tree-sitter structure (folding ranges on a background thread, expand/shrink selection); highlighting stays on syntect. Parsers are created on first use and trees are not kept, to keep memory low
 - `src/workspace.rs` — folder tree, file index, background search
@@ -33,7 +33,8 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/forge.rs` + `src/forge_ui.rs` — "Build a feature": describe a feature, Claude Code writes it into Polyglot's own source on a `feature/<slug>` branch, Polyglot rebuilds, commits and restarts into the new build; undo is `git revert` + rebuild. History lives in `.git/polyglot-features.json` of the source checkout
 - `src/claude.rs` — Claude Code side panel: runs the user's `claude` CLI in stream-json mode, permission cards, `find_claude()`
 - `src/split.rs` — editor groups (split panes): a tree of rows/columns; tabs point at `App::docs` indices, each group has its own view id per document
-- `src/minimap.rs` — minimap beside the editor (draws only visible lines; line tops come from the editor's own layout)
+- `src/code_view.rs` — the code editor widget (replaces egui's `TextEdit` for files): a line index patched on each edit, undo as small diffs shared by every pane, a row map for folds and word wrap, and layout/painting of only the rows on screen. The selection still lives in egui's `TextEditState` under each pane's view id. Edit a document's text through `Doc::set_text` (or the widget), never by assigning `d.text`, so the index and undo stay in step
+- `src/minimap.rs` — minimap beside the editor (draws only visible lines; line tops come from the editor's row map)
 - `src/lsp.rs` — language server client (servers start lazily per language and project root; `cargo test --release -- --ignored` runs it against installed servers)
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 

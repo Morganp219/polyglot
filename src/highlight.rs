@@ -6,7 +6,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-use eframe::egui::{self, text::LayoutJob, Color32, FontId, TextFormat};
+use eframe::egui::Color32;
+#[cfg(test)]
+use eframe::egui::{self, text::LayoutJob, FontId, TextFormat};
 use syntect::highlighting::{
     FontStyle, HighlightState, Highlighter as SynHighlighter, RangedHighlightIterator, Theme,
 };
@@ -17,7 +19,7 @@ use two_face::theme::LazyThemeSet;
 pub const MAX_HIGHLIGHT_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct Highlighting {
-    pub syntaxes: SyntaxSet,
+    pub syntaxes: std::sync::Arc<SyntaxSet>,
     themes: LazyThemeSet,
     pub theme_names: Vec<String>,
 }
@@ -55,12 +57,17 @@ const CHECKPOINT_EVERY: usize = 64;
 #[derive(Default)]
 pub struct DocHighlight {
     key: Option<(String, String)>, // (syntax, theme)
-    text_hash: u64,
     /// Per line: hash of the line text and the end index of its spans in `spans`.
     lines: Vec<(u64, u32)>,
     spans: Vec<Span>,
     styles: Vec<Style>,
     checkpoints: Vec<(ParseState, HighlightState)>,
+    /// Parser state after the last highlighted line (where to continue lazily).
+    state: Option<(ParseState, HighlightState)>,
+    /// Text revision (`code_view::Lines::rev`) the cache was checked against.
+    rev: u64,
+    /// Whole-file highlighting running on a background thread.
+    bg: Option<std::sync::mpsc::Receiver<DocHighlight>>,
 }
 
 impl DocHighlight {
@@ -79,14 +86,25 @@ impl DocHighlight {
         self.spans = Vec::new();
         self.styles = Vec::new();
         self.checkpoints = Vec::new();
-        self.text_hash = 0;
+        self.state = None;
     }
 }
 
 impl DocHighlight {
-    /// Hash of the last highlighted text (0 when the file is too big to highlight).
-    pub fn version(&self) -> u64 {
-        self.text_hash
+    /// Whether the rest of the file is being highlighted on a background thread.
+    pub fn in_background(&self) -> bool {
+        self.bg.is_some()
+    }
+
+    /// Colored runs of one line as (byte length, color, italic, underline).
+    /// Empty when the line has not been highlighted (yet).
+    pub fn line_runs(&self, line: usize) -> impl Iterator<Item = (usize, Color32, bool, bool)> + '_ {
+        let start = if line == 0 { 0 } else { self.lines.get(line - 1).map_or(usize::MAX, |l| l.1 as usize) };
+        let end = self.lines.get(line).map_or(0, |l| l.1 as usize);
+        self.spans.get(start..end.max(start)).unwrap_or(&[]).iter().map(|s| {
+            let st = self.styles.get(s.style as usize).copied().unwrap_or(Style { color: Color32::TRANSPARENT, italic: false, underline: false });
+            (s.len as usize, st.color, st.italic, st.underline)
+        })
     }
 
     /// Colored runs of one line as (byte length, color), from the last layout.
@@ -266,7 +284,7 @@ impl Highlighting {
             .map(String::from)
             .collect();
         theme_names.sort_by_key(|n| n.to_lowercase());
-        Self { syntaxes, themes, theme_names }
+        Self { syntaxes: std::sync::Arc::new(syntaxes), themes, theme_names }
     }
 
     pub fn theme(&self, name: &str) -> &Theme {
@@ -341,7 +359,9 @@ impl Highlighting {
             .clone()
     }
 
-    /// Build a colored layout for `text`, reusing cached work from previous calls.
+    /// Build a colored layout for the whole of `text`, reusing cached work from
+    /// previous calls. The editor lays out rows itself; this is for tests.
+    #[cfg(test)]
     pub fn layout(
         &self,
         cache: &mut DocHighlight,
@@ -362,17 +382,7 @@ impl Highlighting {
             job.append(text, 0.0, TextFormat::simple(font, fg));
             return job;
         }
-
-        let key = (syntax_name.to_string(), theme_name.to_string());
-        if cache.key.as_ref() != Some(&key) {
-            cache.clear();
-            cache.key = Some(key);
-        }
-        let text_hash = hash_of(text);
-        if cache.text_hash != text_hash || cache.lines.is_empty() != text.is_empty() {
-            self.update_cache(cache, syntax_name, theme, text);
-            cache.text_hash = text_hash;
-        }
+        self.prepare(cache, syntax_name, theme_name, text, &crate::code_view::Lines::new(text), usize::MAX, None);
 
         // Build the layout job, merging neighbouring runs that look the same
         // (including across line breaks) so egui has fewer sections to handle.
@@ -431,93 +441,205 @@ impl Highlighting {
         job
     }
 
-    /// Re-highlight the lines of `text` that changed since the cache was filled.
-    fn update_cache(&self, cache: &mut DocHighlight, syntax_name: &str, theme: &Theme, text: &str) {
-        let hashes: Vec<u64> = text.split_inclusive('\n').map(hash_of).collect();
-        // First line that differs from what we highlighted last time.
-        let first_changed = cache
-            .lines
-            .iter()
-            .zip(&hashes)
-            .position(|((old, _), new)| old != new)
-            .unwrap_or(cache.lines.len().min(hashes.len()));
-        if first_changed == hashes.len() && hashes.len() == cache.lines.len() {
+    /// Make sure lines `0..=upto` of `text` are highlighted, reusing earlier work:
+    /// after an edit only lines from the closest checkpoint before the change are
+    /// parsed again, and lines past `upto` wait until they are needed. Stops at
+    /// `deadline` and returns false if it ran out of time (call again next frame).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &self,
+        cache: &mut DocHighlight,
+        syntax_name: &str,
+        theme_name: &str,
+        text: &str,
+        index: &crate::code_view::Lines,
+        upto: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> bool {
+        if text.len() > MAX_HIGHLIGHT_BYTES {
+            if cache.key.is_some() {
+                cache.clear();
+                cache.key = None;
+            }
+            return true;
+        }
+        let key = (syntax_name.to_string(), theme_name.to_string());
+        if cache.key.as_ref() != Some(&key) {
+            cache.clear();
+            cache.key = Some(key);
+            cache.rev = 0;
+        }
+        let n = index.count();
+        let line_of = |i: usize| -> &str {
+            let a = index.line_byte(i);
+            let b = if i + 1 < n { index.line_byte(i + 1) } else { text.len() };
+            text.get(a..b).unwrap_or("")
+        };
+        if cache.rev != index.rev() {
+            // First line that differs from what we highlighted before.
+            let known = cache.lines.len().min(n);
+            let first_changed = match index.first_changed_since(cache.rev) {
+                Some(l) => l.min(known),
+                None => (0..known).find(|&l| hash_of(line_of(l)) != cache.lines[l].0).unwrap_or(known),
+            };
+            if first_changed < cache.lines.len() {
+                let cp = (first_changed / CHECKPOINT_EVERY).min(cache.checkpoints.len().saturating_sub(1));
+                cache.state = cache.checkpoints.get(cp).cloned();
+                cache.checkpoints.truncate(cp);
+                cache.lines.truncate(cp * CHECKPOINT_EVERY);
+                let keep_spans = cache.lines.last().map_or(0, |l| l.1 as usize);
+                cache.spans.truncate(keep_spans);
+            }
+            cache.rev = index.rev();
+        }
+        let target = upto.min(n - 1);
+        if cache.lines.len() > target {
+            return true;
+        }
+        fill(&self.syntaxes, self.theme(theme_name), syntax_name, cache, text, index, target, deadline)
+    }
+
+    /// Highlight the rest of a big file on a background thread, so jumping far
+    /// down doesn't have to wait for the UI thread to parse everything above.
+    /// Call every frame; the result replaces the cache when it arrives (lines
+    /// edited since are re-checked by their hashes). Starts work only when `idle`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn background(
+        &self,
+        cache: &mut DocHighlight,
+        syntax_name: &str,
+        theme_name: &str,
+        text: &str,
+        index: &crate::code_view::Lines,
+        idle: bool,
+        ctx: &eframe::egui::Context,
+    ) {
+        if let Some(rx) = &cache.bg {
+            match rx.try_recv() {
+                Ok(full) => {
+                    cache.bg = None;
+                    if full.key == cache.key && full.lines.len() > cache.lines.len() {
+                        *cache = full;
+                        // Compare line hashes with the current text on the next prepare.
+                        cache.rev = 0;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => cache.bg = None,
+            }
+        }
+        let n = index.count();
+        if !idle || text.len() > MAX_HIGHLIGHT_BYTES || cache.key.is_none() || cache.lines.len() >= n || n < BACKGROUND_LINES {
             return;
         }
-
-        let syntax = self
-            .syntaxes
-            .find_syntax_by_name(syntax_name)
-            .unwrap_or_else(|| self.syntaxes.find_syntax_plain_text());
-        let hl = SynHighlighter::new(theme);
-        let fallback = Fallback::new(theme, syntax);
-        let mut raw: Vec<RawSpan> = Vec::new();
-        let mut bare_from: Vec<(usize, bool)> = Vec::new(); // (byte offset, bare from here on)
-
-        // Resume from the closest saved parser state at or before the change.
-        let cp = (first_changed / CHECKPOINT_EVERY).min(cache.checkpoints.len().saturating_sub(1));
-        let mut state = if cache.checkpoints.is_empty() {
-            (ParseState::new(syntax), HighlightState::new(&hl, ScopeStack::new()))
-        } else {
-            cache.checkpoints[cp].clone()
-        };
-        let restart = if cache.checkpoints.is_empty() { 0 } else { cp * CHECKPOINT_EVERY };
-        cache.checkpoints.truncate(cp);
-        cache.lines.truncate(restart);
-        let keep_spans = cache.lines.last().map_or(0, |l| l.1 as usize);
-        cache.spans.truncate(keep_spans);
-
-        for (i, line) in text.split_inclusive('\n').enumerate().skip(restart) {
-            if i % CHECKPOINT_EVERY == 0 {
-                cache.checkpoints.push(state.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        cache.bg = Some(rx);
+        let syntaxes = self.syntaxes.clone();
+        let theme = self.theme(theme_name).clone();
+        let syntax = syntax_name.to_string();
+        let text = text.to_string();
+        let key = cache.key.clone();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new().name("polyglot-highlight".into()).spawn(move || {
+            let lines = crate::code_view::Lines::new(&text);
+            let mut c = DocHighlight { key, rev: lines.rev(), ..Default::default() };
+            fill(&syntaxes, &theme, &syntax, &mut c, &text, &lines, usize::MAX, None);
+            if tx.send(c).is_ok() {
+                ctx.request_repaint();
             }
-            let ops = state.0.parse_line(line, &self.syntaxes).unwrap_or_default();
-            // Where the scope stack is bare, so the fallback may color words.
-            bare_from.clear();
-            if fallback.is_some() {
-                let mut path = state.1.path.clone();
-                bare_from.push((0, is_bare(path.as_slice())));
-                for (i, op) in &ops {
-                    let _ = path.apply(op);
-                    bare_from.push((*i, is_bare(path.as_slice())));
-                }
-            }
-            let bare_at = |pos: usize| bare_from.iter().rev().find(|(i, _)| *i <= pos).is_some_and(|(_, b)| *b);
-            raw.clear();
-            for (style, _, range) in RangedHighlightIterator::new(&mut state.1, &ops, line, &hl) {
-                let color = to_color(style.foreground);
-                match &fallback {
-                    Some(fb) if color == fb.fg && style.font_style.is_empty() && bare_at(range.start) => {
-                        fb.split(line, range.start, range.end, &mut raw)
-                    }
-                    _ => raw.push(RawSpan {
-                        len: range.len(),
-                        style: Style {
-                            color,
-                            italic: style.font_style.contains(FontStyle::ITALIC),
-                            underline: style.font_style.contains(FontStyle::UNDERLINE),
-                        },
-                    }),
-                }
-            }
-            // Store compactly, merging neighbours that look the same.
-            let mut last: Option<Style> = None;
-            for r in &raw {
-                if last == Some(r.style) {
-                    if let Some(prev) = cache.spans.last_mut() {
-                        prev.len += r.len as u32;
-                        continue;
-                    }
-                }
-                let id = cache.style_id(r.style);
-                cache.spans.push(Span { len: r.len as u32, style: id });
-                last = Some(r.style);
-            }
-            cache.lines.push((hashes[i], cache.spans.len() as u32));
-        }
-        cache.lines.shrink_to(cache.lines.len() + cache.lines.len() / 8 + 16);
-        cache.spans.shrink_to(cache.spans.len() + cache.spans.len() / 8 + 64);
+        });
     }
+}
+
+/// Files with at least this many lines finish highlighting in the background.
+const BACKGROUND_LINES: usize = 3000;
+
+/// Highlight lines from where `cache` stops through `target`.
+#[allow(clippy::too_many_arguments)]
+fn fill(
+    syntaxes: &SyntaxSet,
+    theme: &Theme,
+    syntax_name: &str,
+    cache: &mut DocHighlight,
+    text: &str,
+    index: &crate::code_view::Lines,
+    target: usize,
+    deadline: Option<std::time::Instant>,
+) -> bool {
+    let n = index.count();
+    let line_of = |i: usize| -> &str {
+        let a = index.line_byte(i);
+        let b = if i + 1 < n { index.line_byte(i + 1) } else { text.len() };
+        text.get(a..b).unwrap_or("")
+    };
+    let target = target.min(n - 1);
+    let syntax = syntaxes
+        .find_syntax_by_name(syntax_name)
+        .unwrap_or_else(|| syntaxes.find_syntax_plain_text());
+    let hl = SynHighlighter::new(theme);
+    let fallback = Fallback::new(theme, syntax);
+    let mut raw: Vec<RawSpan> = Vec::new();
+    let mut bare_from: Vec<(usize, bool)> = Vec::new(); // (byte offset, bare from here on)
+    let mut state = match cache.state.take() {
+        Some(s) if !cache.lines.is_empty() => s,
+        _ => (ParseState::new(syntax), HighlightState::new(&hl, ScopeStack::new())),
+    };
+
+    for i in cache.lines.len()..=target {
+        let line = line_of(i);
+        if i % CHECKPOINT_EVERY == 0 {
+            cache.checkpoints.push(state.clone());
+        }
+        let ops = state.0.parse_line(line, syntaxes).unwrap_or_default();
+        // Where the scope stack is bare, so the fallback may color words.
+        bare_from.clear();
+        if fallback.is_some() {
+            let mut path = state.1.path.clone();
+            bare_from.push((0, is_bare(path.as_slice())));
+            for (i, op) in &ops {
+                let _ = path.apply(op);
+                bare_from.push((*i, is_bare(path.as_slice())));
+            }
+        }
+        let bare_at = |pos: usize| bare_from.iter().rev().find(|(i, _)| *i <= pos).is_some_and(|(_, b)| *b);
+        raw.clear();
+        for (style, _, range) in RangedHighlightIterator::new(&mut state.1, &ops, line, &hl) {
+            let color = to_color(style.foreground);
+            match &fallback {
+                Some(fb) if color == fb.fg && style.font_style.is_empty() && bare_at(range.start) => {
+                    fb.split(line, range.start, range.end, &mut raw)
+                }
+                _ => raw.push(RawSpan {
+                    len: range.len(),
+                    style: Style {
+                        color,
+                        italic: style.font_style.contains(FontStyle::ITALIC),
+                        underline: style.font_style.contains(FontStyle::UNDERLINE),
+                    },
+                }),
+            }
+        }
+        // Store compactly, merging neighbours that look the same.
+        let mut last: Option<Style> = None;
+        for r in &raw {
+            if last == Some(r.style) {
+                if let Some(prev) = cache.spans.last_mut() {
+                    prev.len += r.len as u32;
+                    continue;
+                }
+            }
+            let id = cache.style_id(r.style);
+            cache.spans.push(Span { len: r.len as u32, style: id });
+            last = Some(r.style);
+        }
+        cache.lines.push((hash_of(line), cache.spans.len() as u32));
+        if i % 16 == 15 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            cache.state = Some(state);
+            return false;
+        }
+    }
+    cache.state = Some(state);
+    true
 }
 
 #[cfg(test)]
