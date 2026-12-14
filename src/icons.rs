@@ -30,6 +30,7 @@ pub enum Icon {
     Recents,
     Moon,
     Camera,
+    Blocks,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
@@ -130,6 +131,13 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
             } else {
                 p.line_segment([at(3.5, 12.0), at(20.5, 12.0)], s);
             }
+        }
+        Icon::Blocks => {
+            // Extensions: three blocks and a fourth lifted off the corner.
+            for (x, y) in [(3.5, 11.5), (3.5, 3.5), (11.5, 11.5)] {
+                p.rect_stroke(Rect::from_min_size(at(x, y), vec2(8.0 * u, 8.0 * u)), 1.5 * u, s, egui::StrokeKind::Middle);
+            }
+            p.rect_stroke(Rect::from_min_size(at(13.5, 1.5), vec2(8.0 * u, 8.0 * u)), 1.5 * u, s, egui::StrokeKind::Middle);
         }
         Icon::Terminal => {
             p.rect_stroke(Rect::from_min_max(at(2.5, 4.0), at(21.5, 20.0)), 3.0 * u, s, egui::StrokeKind::Middle);

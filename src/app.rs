@@ -15,6 +15,7 @@ use crate::claude::{self, ClaudePanel};
 use crate::edit_ops::{self, Edit};
 use crate::icons::{self, Icon};
 use crate::split::{self, Edge, GroupId};
+use crate::extensions::{self as ext, Registry};
 use crate::highlight::{to_color, DocHighlight, Highlighting};
 use crate::syntax_tree::{self, FoldRange, FoldWorker, Lang};
 use crate::terminal::{PanelAction, Terminal};
@@ -52,6 +53,8 @@ pub struct Settings {
     pub lsp: bool,
     /// Format the file with its language server when saving (File: Save).
     pub format_on_save: bool,
+    /// Ids of installed extensions the user turned off.
+    pub disabled_extensions: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -73,6 +76,7 @@ impl Default for Settings {
             minimap: true,
             lsp: true,
             format_on_save: true,
+            disabled_extensions: vec![],
         }
     }
 }
@@ -198,6 +202,7 @@ enum Cmd {
     SplitRight, SplitDown, JoinGroups, FocusNextGroup, FocusGroup1, FocusGroup2, FocusGroup3, MoveToNextGroup, MoveToPrevGroup,
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
     FormatDocument, ToggleFormatOnSave, RenameSymbol,
+    ShowExtensions, ReloadExtensions, InstallExtensionFolder, InstallExtensionGit, NewExtension, OpenExtensionsFolder,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -241,6 +246,7 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::KillTerminal, "Terminal: Kill the Active Terminal", None),
     (Cmd::ClearTerminal, "Terminal: Clear", None),
     (Cmd::FindInFiles, "Search: Find in Files", sc(CMD_SHIFT, Key::F)),
+    (Cmd::ShowExtensions, "Extensions: Show Extensions", sc(CMD_SHIFT, Key::X)),
     (Cmd::BuildFeature, "Polyglot: Build a Feature…", sc(CMD_SHIFT, Key::B)),
     (Cmd::ToggleDevices, "Devices: Toggle iOS / Android Simulators", sc(CMD_SHIFT, Key::D)),
     (Cmd::DevicesStop, "Devices: Stop the Running App", None),
@@ -307,6 +313,11 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::LspServers, "Language Servers: Show Installed", None),
     (Cmd::LspRestart, "Language Servers: Restart", None),
     (Cmd::ToggleLsp, "Language Servers: Turn On / Off", None),
+    (Cmd::ReloadExtensions, "Extensions: Reload", None),
+    (Cmd::InstallExtensionFolder, "Extensions: Install from Folder…", None),
+    (Cmd::InstallExtensionGit, "Extensions: Install from Git URL…", None),
+    (Cmd::NewExtension, "Extensions: Create New Extension…", None),
+    (Cmd::OpenExtensionsFolder, "Extensions: Open Extensions Folder", None),
 ];
 
 // ------------------------------------------------------------------ overlays
@@ -327,6 +338,8 @@ enum PalMode {
 enum PalAction {
     Open(PathBuf),
     Run(Cmd),
+    /// An extension's command, by index into `Registry::commands`.
+    RunExt(usize),
     Theme(String),
     Language(String),
     Line(usize, usize),
@@ -359,11 +372,15 @@ enum Modal {
     UnsavedClose(usize),
     UnsavedQuit,
     Message(String),
+    /// Uninstall an extension: its folder and name.
+    ConfirmUninstall(PathBuf, String),
 }
 enum InputKind {
     NewFile(PathBuf),
     NewFolder(PathBuf),
     Rename(PathBuf),
+    ExtensionGit,
+    NewExtension,
 }
 
 #[derive(Default)]
@@ -378,6 +395,17 @@ enum SideView {
     Explorer,
     Search,
     Git,
+    Extensions,
+}
+
+/// An extension command running in the background whose output goes back into a file.
+struct ExtJob {
+    rx: std::sync::mpsc::Receiver<ext::JobResult>,
+    doc: usize,
+    path: Option<PathBuf>,
+    /// Text hash when the command started: if the file changed since, the output isn't applied.
+    hash: u64,
+    sel: (usize, usize),
 }
 
 #[derive(Default)]
@@ -466,6 +494,12 @@ pub struct App {
     formatting: Option<PendingFormat>,
     /// The rename box (F2).
     rename: Option<RenameBox>,
+    ext: Registry,
+    ext_jobs: Vec<ExtJob>,
+    ext_install: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Extension panel: which card is open, and the filter text.
+    ext_open: Option<String>,
+    ext_filter: String,
 }
 
 /// Formatting waits for the language server; saving waits for formatting, but not forever.
@@ -511,6 +545,8 @@ struct Completion {
     prefix: Option<String>,
     enc: lsp::Enc,
     scroll: bool,
+    /// Extension snippets for this file, added after the language server's suggestions.
+    snippets: Vec<lsp::CompletionItem>,
 }
 
 #[derive(Default)]
@@ -576,8 +612,14 @@ impl App {
         let mut claude = ClaudePanel::default();
         claude.mode = settings.claude_mode;
         claude.claude_path = settings.claude_path.clone();
+        let extensions = Registry::load(&settings.disabled_extensions);
         let mut app = Self {
-            hl: Highlighting::new(),
+            hl: Highlighting::with_extensions(&extensions.grammar_files, &extensions.theme_files),
+            ext: extensions,
+            ext_jobs: vec![],
+            ext_install: None,
+            ext_open: None,
+            ext_filter: String::new(),
             settings,
             ws: None,
             docs: vec![],
@@ -981,7 +1023,7 @@ impl App {
                 if let Some(i) = self.active() {
                     let at = TextEditStateExt::selection(ctx, self.view_id(self.layout.focused, i)).1;
                     if !self.request_completion(i, at, None) {
-                        self.notify("No language server for this file");
+                        self.notify("No language server or snippets for this file");
                     }
                 }
             }
@@ -1013,6 +1055,39 @@ impl App {
                 self.notify(if self.settings.format_on_save { "Format on Save on" } else { "Format on Save off" });
             }
             Cmd::RenameSymbol => self.start_rename(ctx),
+            Cmd::ShowExtensions => {
+                self.settings.show_sidebar = true;
+                self.side = SideView::Extensions;
+            }
+            Cmd::ReloadExtensions => {
+                self.reload_extensions();
+                let n = self.ext.list.iter().filter(|e| e.enabled).count();
+                let problems = self.ext.problem_count() + self.hl.problems.len();
+                self.notify(if problems > 0 { format!("{n} extension(s) loaded, {problems} problem(s): see Extensions") } else { format!("{n} extension(s) loaded") });
+            }
+            Cmd::InstallExtensionFolder => {
+                if let Some(dir) = rfd::FileDialog::new().set_title("Choose an extension folder").pick_folder() {
+                    match ext::install_from_folder(&dir) {
+                        Ok(name) => {
+                            self.reload_extensions();
+                            self.notify(format!("Installed {name}"));
+                        }
+                        Err(e) => self.modal = Some(Modal::Message(e)),
+                    }
+                }
+            }
+            Cmd::InstallExtensionGit => {
+                self.modal = Some(Modal::Input { title: "Git URL of the extension".into(), value: String::new(), kind: InputKind::ExtensionGit, focus: true });
+            }
+            Cmd::NewExtension => {
+                self.modal = Some(Modal::Input { title: "Name of the new extension".into(), value: String::new(), kind: InputKind::NewExtension, focus: true });
+            }
+            Cmd::OpenExtensionsFolder => {
+                if let Some(dir) = ext::extensions_dir() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    self.open_folder(dir);
+                }
+            }
             Cmd::ShowLanguages | Cmd::Shortcuts => self.open_palette(PalMode::Info { shortcuts: cmd == Cmd::Shortcuts }, ""),
             Cmd::Find => {
                 let sel = self.selected_text(ctx);
@@ -1059,7 +1134,7 @@ impl App {
             }
             Cmd::ToggleComment => {
                 let syntax = self.active().map(|i| self.docs[i].syntax.clone()).unwrap_or_default();
-                let (line, block) = edit_ops::comment_tokens(&syntax);
+                let (line, block) = ext::comments_for(&syntax).unwrap_or_else(|| edit_ops::comment_tokens(&syntax));
                 self.apply_edit(|t, s| Some(edit_ops::toggle_comment(t, s, line, block)), ctx);
             }
             Cmd::Indent => self.apply_edit(|t, s| Some(edit_ops::indent(t, if s.0 == s.1 { (s.0, s.0) } else { s }, &unit)).map(|mut e| {
@@ -1585,6 +1660,346 @@ impl App {
     }
 
     /// New terminals start in the open folder, else the active file's folder, else the home folder.
+    // -------------------------------------------------------------- extensions
+
+    /// Grammar name and LSP language id of the active file.
+    fn active_language(&self) -> (String, Option<&'static str>) {
+        let Some(i) = self.active() else { return (String::new(), None) };
+        let d = &self.docs[i];
+        let lang = d.path.as_deref().and_then(|p| lsp::language_id(p, &d.syntax));
+        (d.syntax.clone(), lang)
+    }
+
+    /// Extension snippets for a document, as completion items.
+    fn snippet_items(&self, i: usize) -> Vec<lsp::CompletionItem> {
+        let d = &self.docs[i];
+        let lang = d.path.as_deref().and_then(|p| lsp::language_id(p, &d.syntax));
+        self.ext
+            .snippets_for(&d.syntax, lang)
+            .into_iter()
+            .map(|s| lsp::CompletionItem {
+                label: s.prefix.clone(),
+                detail: if s.description.is_empty() { s.name.clone() } else { s.description.clone() },
+                kind: 15,
+                filter: s.prefix.clone(),
+                sort: format!("~{}", s.prefix),
+                insert: s.body.clone(),
+                snippet: true,
+                edit: None,
+                additional: vec![],
+                preselect: false,
+            })
+            .collect()
+    }
+
+    /// Read the extensions folder again and rebuild everything that depends on it.
+    fn reload_extensions(&mut self) {
+        self.ext = Registry::load(&self.settings.disabled_extensions);
+        self.hl = Highlighting::with_extensions(&self.ext.grammar_files, &self.ext.theme_files);
+        for d in &mut self.docs {
+            if d.path.is_some() {
+                d.syntax = self.hl.detect(d.path.as_deref(), &d.text);
+            } else if self.hl.syntaxes.find_syntax_by_name(&d.syntax).is_none() {
+                d.syntax = "Plain Text".into();
+            }
+            d.hl = DocHighlight::default();
+            d.minimap.clear();
+        }
+        self.theme_applied.clear();
+        self.completion = None;
+        if self.settings.lsp {
+            self.lsp.restart();
+        }
+    }
+
+    /// Run an extension's command, by index into `Registry::commands`.
+    fn run_ext(&mut self, k: usize, ctx: &egui::Context) {
+        let Some(c) = self.ext.commands.get(k).cloned() else { return };
+        let active = self.active();
+        if c.cmd.save {
+            if let Some(i) = active.filter(|i| self.docs[*i].path.is_some() && self.docs[*i].dirty()) {
+                self.save(i, false);
+            }
+        }
+        let mut vars = ext::Vars { workspace: self.ws.as_ref().map(|w| w.root.clone()), ..Default::default() };
+        let mut sel = (0, 0);
+        if let Some(i) = active {
+            let d = &self.docs[i];
+            let s = TextEditStateExt::selection(ctx, self.view_id(self.layout.focused, i));
+            sel = (s.0.min(s.1), s.0.max(s.1));
+            vars.file = d.path.clone();
+            vars.line = edit_ops::line_col(&d.text, s.1).0;
+            vars.selected = d.text.chars().skip(sel.0).take(sel.1 - sel.0).collect();
+        }
+        let line = ext::expand(&c.cmd.run, &vars, &c.ext_dir);
+        let cwd = ext::cwd_for(&c.cmd, &vars).or_else(|| self.terminal_cwd());
+        use ext::Output;
+        if c.cmd.output == Output::Terminal {
+            self.term.run_command(&line, cwd.as_deref(), ctx);
+            return;
+        }
+        let needs_doc = matches!(c.cmd.output, Output::ReplaceSelection | Output::ReplaceDocument | Output::Insert);
+        let Some(i) = active.or(if needs_doc { None } else { Some(usize::MAX) }) else {
+            self.notify("Open a file first");
+            return;
+        };
+        let (input, hash, path) = match self.docs.get(i) {
+            Some(d) => {
+                // Stdin gets the selection, or the whole file when nothing is selected.
+                let input = if c.cmd.output == Output::ReplaceDocument || sel.0 == sel.1 { d.text.clone() } else { vars.selected.clone() };
+                (input, text_hash(&d.text), d.path.clone())
+            }
+            None => (String::new(), 0, None),
+        };
+        let rx = ext::run_captured(c.cmd.title.clone(), line, cwd, input, c.cmd.output, ctx.clone());
+        self.ext_jobs.push(ExtJob { rx, doc: i, path, hash, sel });
+    }
+
+    /// Apply what finished extension commands and installs sent back.
+    fn poll_extensions(&mut self, _ctx: &egui::Context) {
+        use ext::Output;
+        let mut done = vec![];
+        self.ext_jobs.retain(|j| match j.rx.try_recv() {
+            Ok(r) => {
+                done.push((r, j.doc, j.path.clone(), j.hash, j.sel));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for (r, i, path, hash, sel) in done {
+            let out = match r.result {
+                Ok(o) => o,
+                Err(e) => {
+                    self.modal = Some(Modal::Message(format!("{}\n\n{e}", r.title)));
+                    continue;
+                }
+            };
+            match r.output {
+                Output::Message => {
+                    let t = out.trim();
+                    if t.is_empty() {
+                        self.notify(format!("{}: done", r.title));
+                    } else if !t.contains('\n') && t.chars().count() <= 100 {
+                        self.notify(t.to_string());
+                    } else {
+                        self.modal = Some(Modal::Message(t.to_string()));
+                    }
+                }
+                Output::NewFile => {
+                    self.new_untitled();
+                    if let Some(j) = self.active() {
+                        self.docs[j].text = out;
+                        self.docs[j].jump = Some((0, 0));
+                    }
+                }
+                Output::ReplaceSelection | Output::ReplaceDocument | Output::Insert => {
+                    let ok = self.docs.get(i).map(|d| d.path == path && text_hash(&d.text) == hash).unwrap_or(false);
+                    if !ok {
+                        self.notify(format!("{}: the file changed while it ran, so its output wasn't applied", r.title));
+                        continue;
+                    }
+                    let d = &mut self.docs[i];
+                    let (a, b) = match r.output {
+                        Output::Insert => (sel.1, sel.1),
+                        Output::ReplaceSelection if sel.0 != sel.1 => sel,
+                        _ => (0, d.text.chars().count()),
+                    };
+                    let replaced: String = d.text.chars().skip(a).take(b - a).collect();
+                    let mut new = out;
+                    // `sort`, `jq` & co. end with a newline: keep the line structure the selection had.
+                    if !replaced.ends_with('\n') && new.ends_with('\n') && (b - a < d.text.chars().count() || r.output == Output::Insert) {
+                        new.pop();
+                        if new.ends_with('\r') {
+                            new.pop();
+                        }
+                    }
+                    if new == replaced {
+                        self.notify(format!("{}: no changes", r.title));
+                        continue;
+                    }
+                    let (ba, bb) = (edit_ops::char_to_byte(&d.text, a), edit_ops::char_to_byte(&d.text, b));
+                    let n = new.chars().count();
+                    d.text.replace_range(ba..bb, &new);
+                    d.last_edit = 0.0;
+                    d.jump = Some(if r.output == Output::Insert { (a + n, a + n) } else if b - a < d.text.chars().count() && sel.0 != sel.1 { (a, a + n) } else { (sel.1.min(d.text.chars().count()), sel.1.min(d.text.chars().count())) });
+                }
+                Output::Terminal => {}
+            }
+        }
+        if let Some(rx) = &self.ext_install {
+            match rx.try_recv() {
+                Ok(Ok(name)) => {
+                    self.ext_install = None;
+                    self.reload_extensions();
+                    self.notify(format!("Installed {name}"));
+                }
+                Ok(Err(e)) => {
+                    self.ext_install = None;
+                    self.modal = Some(Modal::Message(e));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.ext_install = None,
+            }
+        }
+    }
+
+    fn extensions_ui(&mut self, ui: &mut Ui, accent: Color32) {
+        ui.horizontal(|ui| {
+            let n = self.ext.list.len();
+            ui.label(RichText::new(if n == 1 { "1 installed".to_string() } else { format!("{n} installed") }).size(12.0).weak());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::small(ui, Icon::Refresh, "Reload extensions").clicked() {
+                    self.pending_cmds.push(Cmd::ReloadExtensions);
+                }
+                if icons::small(ui, Icon::Folder, "Open the extensions folder").clicked() {
+                    self.pending_cmds.push(Cmd::OpenExtensionsFolder);
+                }
+                if icons::small(ui, Icon::Plus, "Create a new extension").clicked() {
+                    self.pending_cmds.push(Cmd::NewExtension);
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            if ui.small_button("Install from folder…").clicked() {
+                self.pending_cmds.push(Cmd::InstallExtensionFolder);
+            }
+            if ui.small_button("From Git URL…").clicked() {
+                self.pending_cmds.push(Cmd::InstallExtensionGit);
+            }
+        });
+        if self.ext_install.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Installing…").small());
+            });
+        }
+        ui.add_space(4.0);
+        if self.ext.list.len() > 4 {
+            ui.add(TextEdit::singleline(&mut self.ext_filter).hint_text("Filter installed extensions").desired_width(f32::INFINITY));
+            ui.add_space(4.0);
+        }
+        let warn = severity_color(2);
+        for p in &self.hl.problems {
+            ui.colored_label(warn, RichText::new(p).small());
+        }
+        if self.ext.list.is_empty() {
+            ui.add_space(10.0);
+            ui.label("No extensions yet.");
+            ui.add_space(4.0);
+            ui.label(RichText::new("Extensions add languages, grammars, color themes, snippets, language servers and commands without changing Polyglot. Create one to see how they work, or install one from a folder or a Git repository.").small().weak());
+            if let Some(dir) = ext::extensions_dir() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(dir.display().to_string()).small().monospace().weak());
+            }
+            return;
+        }
+        let filter = self.ext_filter.trim().to_lowercase();
+        let mut toggle: Option<(String, bool)> = None;
+        let mut open_card: Option<Option<String>> = None;
+        let mut uninstall: Option<(PathBuf, String)> = None;
+        let mut open_file: Option<PathBuf> = None;
+        let mut run: Option<usize> = None;
+        let mut themes = false;
+        let card_bg = ui.visuals().faint_bg_color;
+        ScrollArea::vertical().auto_shrink(false).id_salt("extensions").show(ui, |ui| {
+            for e in &self.ext.list {
+                let m = &e.manifest;
+                if !filter.is_empty() && !format!("{} {} {}", m.name, m.id, m.description).to_lowercase().contains(&filter) {
+                    continue;
+                }
+                let is_open = self.ext_open.as_deref() == Some(e.id());
+                let broken = !e.enabled && !self.settings.disabled_extensions.iter().any(|d| d == e.id());
+                let resp = egui::Frame::new().fill(card_bg).corner_radius(10.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let name_color = if e.enabled { ui.visuals().strong_text_color() } else { ui.visuals().text_color().gamma_multiply(0.55) };
+                        ui.label(RichText::new(&m.name).strong().color(name_color));
+                        if !m.version.is_empty() {
+                            ui.label(RichText::new(format!("v{}", m.version)).small().weak());
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut on = e.enabled;
+                            let r = ui.add_enabled(!broken, egui::Checkbox::without_text(&mut on));
+                            let r = r.on_hover_text(if broken { "Fix the problems below, then reload" } else if e.enabled { "Turn off" } else { "Turn on" });
+                            if r.changed() {
+                                toggle = Some((e.id().to_string(), on));
+                            }
+                        });
+                    });
+                    if !m.description.is_empty() {
+                        ui.label(RichText::new(&m.description).small());
+                    }
+                    ui.label(RichText::new(e.summary()).small().color(if e.enabled { accent } else { ui.visuals().weak_text_color() }));
+                    for p in &e.problems {
+                        ui.colored_label(warn, RichText::new(p).small());
+                    }
+                    if is_open {
+                        ui.add_space(4.0);
+                        let c = &m.contributes;
+                        if !m.author.is_empty() {
+                            ui.label(RichText::new(format!("by {}", m.author)).small().weak());
+                        }
+                        for l in &c.languages {
+                            let exts: Vec<String> = l.extensions.iter().map(|x| format!(".{}", x.trim_start_matches('.'))).chain(l.filenames.iter().cloned()).collect();
+                            let name = if l.name.is_empty() { &l.id } else { &l.name };
+                            ui.label(RichText::new(format!("Language  {name}  {}", exts.join(" "))).small());
+                        }
+                        for s in &c.language_servers {
+                            let found = ext::server_for(s.languages.first().map(String::as_str).unwrap_or("")).is_some();
+                            ui.label(RichText::new(format!("Server  {} {}  for {}", s.command, s.args.join(" "), s.languages.join(", "))).small()).on_hover_text(if found { "Starts when you open a matching file" } else { "" });
+                        }
+                        for (k, cmd) in self.ext.commands.iter().enumerate().filter(|(_, x)| x.ext_dir == e.dir) {
+                            let key = cmd.shortcut.map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                            if ui.link(RichText::new(format!("▶ {}  {key}", cmd.cmd.title)).small()).on_hover_text(&cmd.cmd.run).clicked() {
+                                run = Some(k);
+                            }
+                        }
+                        if !c.themes.is_empty() && ui.link(RichText::new("Pick a color theme…").small()).clicked() {
+                            themes = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Edit manifest").clicked() {
+                                open_file = Some(e.dir.join(ext::MANIFEST));
+                            }
+                            if ui.small_button("Uninstall").clicked() {
+                                uninstall = Some((e.dir.clone(), m.name.clone()));
+                            }
+                        });
+                    }
+                });
+                let click = ui.interact(resp.response.rect, Id::new(("ext-card", e.id())), Sense::click());
+                if click.clicked() {
+                    open_card = Some(if is_open { None } else { Some(e.id().to_string()) });
+                }
+                ui.add_space(6.0);
+            }
+        });
+        if let Some(o) = open_card {
+            self.ext_open = o;
+        }
+        if let Some((id, on)) = toggle {
+            self.settings.disabled_extensions.retain(|d| *d != id);
+            if !on {
+                self.settings.disabled_extensions.push(id);
+            }
+            self.reload_extensions();
+        }
+        if let Some((dir, name)) = uninstall {
+            self.modal = Some(Modal::ConfirmUninstall(dir, name));
+        }
+        if let Some(p) = open_file {
+            self.open_file(&p);
+        }
+        if let Some(k) = run {
+            self.run_ext(k, ui.ctx());
+        }
+        if themes {
+            self.pending_cmds.push(Cmd::PickTheme);
+        }
+    }
+
     fn terminal_cwd(&self) -> Option<PathBuf> {
         self.ws.as_ref().map(|w| w.root.clone())
             .or_else(|| self.active().and_then(|i| self.docs[i].path.as_ref()?.parent().map(Path::to_path_buf)))
@@ -1673,6 +2088,8 @@ impl App {
         // terminal's own shortcuts and (on macOS) Cmd shortcuts still reach the editor.
         let in_term = self.term.open && self.term.focused;
         let mut fired = None;
+        let mut fired_ext = None;
+        let (grammar, lang) = self.active_language();
         ctx.input_mut(|i| {
             for (cmd, _, shortcut) in COMMANDS {
                 if let Some(s) = shortcut {
@@ -1693,6 +2110,18 @@ impl App {
                     }
                 }
             }
+            // Extension shortcuts come after the built-in ones, so they can't take over a built-in key.
+            if fired.is_none() && fired_ext.is_none() && !palette_open && !in_term {
+                let (grammar, lang) = (grammar.as_str(), lang);
+                for (k, c) in self.ext.commands.iter().enumerate() {
+                    if let Some(s) = &c.shortcut {
+                        if Registry::applies(&c.cmd, grammar, lang) && i.consume_shortcut(s) {
+                            fired_ext = Some(k);
+                            break;
+                        }
+                    }
+                }
+            }
             // Tab / Shift+Tab with a multi-line selection indent the block (handled before the TextEdit sees it).
             // With Shift held, [ and ] arrive as { and } on most layouts.
             if fired.is_none() && FOLD_MODS.shift && !palette_open {
@@ -1706,6 +2135,9 @@ impl App {
         if let Some(c) = fired {
             self.run(c, ctx);
         }
+        if let Some(k) = fired_ext {
+            self.run_ext(k, ctx);
+        }
         // Chord-free extras: Ctrl+K Ctrl+T style chords are replaced by palette entries.
     }
 
@@ -1716,6 +2148,7 @@ impl App {
     }
 
     fn palette_items(&mut self, ctx: &egui::Context) {
+        let (grammar, lang) = self.active_language();
         let Some(p) = &mut self.palette else { return };
         // Typing ">" in quick open switches to commands, like VS Code; ":" goes to a line.
         if p.mode == PalMode::Files && p.query.starts_with('>') {
@@ -1769,6 +2202,15 @@ impl App {
                     if let Some((score, m)) = fuzzy(&q, label) {
                         let hint = shortcut.map(|s| ctx.format_shortcut(&s)).unwrap_or_default();
                         items.push((score, item(label.to_string(), String::new(), hint, m, PalAction::Run(*cmd))));
+                    }
+                }
+                for (k, c) in self.ext.commands.iter().enumerate() {
+                    if !Registry::applies(&c.cmd, &grammar, lang) {
+                        continue;
+                    }
+                    if let Some((score, m)) = fuzzy(&q, &c.cmd.title) {
+                        let hint = c.shortcut.map(|s| ctx.format_shortcut(&s)).unwrap_or_default();
+                        items.push((score, item(c.cmd.title.clone(), c.ext_name.clone(), hint, m, PalAction::RunExt(k))));
                     }
                 }
             }
@@ -1999,6 +2441,7 @@ impl App {
                     self.open_file(&path);
                 }
                 Some(PalAction::Run(c)) => self.run(c, ctx),
+                Some(PalAction::RunExt(k)) => self.run_ext(k, ctx),
                 Some(PalAction::Theme(t)) => self.settings.theme = t,
                 Some(PalAction::Language(l)) => {
                     if let Some(i) = self.active() {
@@ -3095,12 +3538,18 @@ impl App {
                 self.lsp.sync(p, &d.syntax, &d.text, text_hash(&d.text), ws_root.as_deref());
             }
         }
-        if let (Some(p), Some(c)) = (&path, cursor_now) {
-            if te.response.changed() && self.lsp.attached(p) {
+        let attached = path.as_ref().map(|p| self.lsp.attached(p)).unwrap_or(false);
+        let has_snippets = !attached && {
+            let lang = path.as_deref().and_then(|p| lsp::language_id(p, &d.syntax));
+            !self.ext.snippets_for(&d.syntax, lang).is_empty()
+        };
+        if let Some(c) = cursor_now {
+            if te.response.changed() && (attached || has_snippets) {
                 let typed = if d.text.len() > prev_len && c > 0 { d.text.chars().nth(c - 1) } else { None };
                 let open = self.completion.as_ref().filter(|cp| cp.doc == view);
+                let triggers: &[char] = match &path { Some(p) if attached => self.lsp.trigger_chars(p), _ => &[] };
                 match typed {
-                    Some(ch) if !is_ident(ch) && self.lsp.trigger_chars(p).contains(&ch) => want_completion = Some((c, Some(ch))),
+                    Some(ch) if !is_ident(ch) && triggers.contains(&ch) => want_completion = Some((c, Some(ch))),
                     Some(ch) if is_ident(ch) => match open {
                         None if word_start(&d.text, c) == c - 1 => want_completion = Some((c, None)),
                         Some(cp) if cp.incomplete && !cp.waiting => want_completion = Some((c, None)),
@@ -3353,26 +3802,34 @@ impl App {
         // Suggestions belong to the focused pane's view of the file.
         let view = self.view_id(self.layout.focused, i);
         let d = &self.docs[i];
-        let Some(p) = d.path.clone() else { return false };
-        if !self.settings.lsp || !self.lsp.completion(&p, &d.text, at, trigger) {
+        let snippets = self.snippet_items(i);
+        let path = d.path.clone();
+        let asked = match &path {
+            Some(p) => self.settings.lsp && self.lsp.completion(p, &d.text, at, trigger),
+            None => false,
+        };
+        // Without a language server, extension snippets still show (but not after `.` and friends).
+        if !asked && (snippets.is_empty() || trigger.is_some()) {
             return false;
         }
         let anchor = word_start(&d.text, at);
         let prev = self.completion.take().filter(|c| c.doc == view && c.anchor == anchor);
-        let (items, shown) = prev.map(|c| (c.items, c.shown)).unwrap_or_default();
+        let (items, shown) = if asked { prev.map(|c| (c.items, c.shown)).unwrap_or_default() } else { (snippets.clone(), vec![]) };
+        let p = path.unwrap_or_default();
         self.completion = Some(Completion {
             doc: view,
             enc: self.lsp.encoding(&p),
             path: p,
             anchor,
             req_at: at,
-            waiting: true,
+            waiting: asked,
             incomplete: false,
             items,
             shown,
             sel: 0,
             prefix: None,
             scroll: true,
+            snippets,
         });
         true
     }
@@ -3382,6 +3839,7 @@ impl App {
             lsp::Event::Completion { path, at, items, incomplete, enc } => {
                 if let Some(cp) = self.completion.as_mut().filter(|c| c.path == path && c.req_at == at) {
                     cp.items = items;
+                    cp.items.extend(cp.snippets.iter().cloned());
                     cp.incomplete = incomplete;
                     cp.enc = enc;
                     cp.waiting = false;
@@ -3786,6 +4244,14 @@ impl App {
                     ui.label(msg.as_str());
                     if ui.button("OK").clicked() { done = Some(false) }
                 }
+                Modal::ConfirmUninstall(_, name) => {
+                    ui.label(format!("Uninstall {name}? Its folder will be deleted."));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Uninstall").clicked() { done = Some(true) }
+                        if ui.button("Cancel").clicked() { done = Some(false) }
+                    });
+                }
             }
         });
         if resp.should_close() && done.is_none() {
@@ -3802,7 +4268,29 @@ impl App {
                 if value.is_empty() {
                     return;
                 }
+                match &kind {
+                    InputKind::ExtensionGit => {
+                        self.ext_install = Some(ext::install_from_git(value, ctx.clone()));
+                        self.settings.show_sidebar = true;
+                        self.side = SideView::Extensions;
+                        self.notify("Installing extension…");
+                        return;
+                    }
+                    InputKind::NewExtension => {
+                        match ext::scaffold(&value) {
+                            Ok(manifest) => {
+                                self.reload_extensions();
+                                self.open_file(&manifest);
+                                self.notify("Extension created. Edit it, then run Extensions: Reload");
+                            }
+                            Err(e) => self.modal = Some(Modal::Message(e)),
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
                 let res = match &kind {
+                    InputKind::ExtensionGit | InputKind::NewExtension => return,
                     InputKind::NewFile(dir) => {
                         let p = dir.join(&value);
                         if p.exists() { Err(std::io::Error::other("A file with that name already exists")) } else {
@@ -3900,6 +4388,13 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Modal::Message(_) => {}
+            Modal::ConfirmUninstall(dir, name) => match ext::uninstall(&dir) {
+                Ok(()) => {
+                    self.reload_extensions();
+                    self.notify(format!("Uninstalled {name}"));
+                }
+                Err(e) => self.modal = Some(Modal::Message(format!("Couldn't uninstall: {e}"))),
+            },
         }
     }
 
@@ -4144,6 +4639,7 @@ impl eframe::App for App {
 
         self.handle_shortcuts(&ctx);
         self.poll_git(&ctx);
+        self.poll_extensions(&ctx);
         for ev in self.lsp.poll() {
             self.on_lsp(ev, &ctx);
         }
@@ -4310,11 +4806,15 @@ impl eframe::App for App {
                         // Segmented switch
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let w = ((ui.available_width() - 8.0) / 3.0).floor();
+                            // Three labelled segments and a square one with the extensions icon.
+                            let ext_w = 30.0;
+                            let w = ((ui.available_width() - 12.0 - ext_w) / 3.0).floor();
                             let n = self.git.status.as_ref().map(|s| s.changes.len()).unwrap_or(0);
                             let git_label = if n > 0 { format!("Git · {n}") } else { "Git".to_string() };
-                            for (label, view) in [("Files".to_string(), SideView::Explorer), ("Search".to_string(), SideView::Search), (git_label, SideView::Git)] {
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+                            for (label, view) in [("Files".to_string(), SideView::Explorer), ("Search".to_string(), SideView::Search), (git_label, SideView::Git), (String::new(), SideView::Extensions)] {
+                                let is_ext = view == SideView::Extensions;
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(if is_ext { ext_w } else { w }, 26.0), Sense::click());
+                                let resp = if is_ext { resp.on_hover_text("Extensions") } else { resp };
                                 let on = self.side == view;
                                 if on {
                                     ui.painter().rect_filled(rect, 8.0, accent.gamma_multiply(0.18));
@@ -4322,7 +4822,14 @@ impl eframe::App for App {
                                     ui.painter().rect_filled(rect, 8.0, ui.visuals().widgets.hovered.weak_bg_fill);
                                 }
                                 let fg = if on { ui.visuals().strong_text_color() } else { ui.visuals().text_color().gamma_multiply(0.6) };
-                                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(12.5), fg);
+                                if is_ext {
+                                    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0)), Icon::Blocks, fg);
+                                    if self.ext.problem_count() + self.hl.problems.len() > 0 {
+                                        ui.painter().circle_filled(rect.right_top() + Vec2::new(-6.0, 6.0), 3.0, severity_color(2));
+                                    }
+                                } else {
+                                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(12.5), fg);
+                                }
                                 if resp.clicked() {
                                     self.side = view;
                                     if view == SideView::Search { self.search.focus = true; }
@@ -4334,6 +4841,7 @@ impl eframe::App for App {
                             SideView::Explorer => self.explorer_ui(ui),
                             SideView::Search => self.search_ui(ui),
                             SideView::Git => self.git_ui(ui, accent),
+                            SideView::Extensions => self.extensions_ui(ui, accent),
                         }
                     });
                 });

@@ -196,6 +196,16 @@ impl Terminal {
         self.focus_next = true;
     }
 
+    /// Open a new terminal tab and type a command line into its shell (extension commands).
+    pub fn run_command(&mut self, line: &str, cwd: Option<&Path>, ctx: &egui::Context) {
+        self.new_session(cwd, ctx);
+        if self.error.is_none() {
+            if let Some(s) = self.sessions.get_mut(self.active) {
+                s.write(format!("{line}\r").as_bytes());
+            }
+        }
+    }
+
     pub fn kill_active(&mut self) {
         if self.active < self.sessions.len() {
             self.sessions.remove(self.active);
