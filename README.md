@@ -16,7 +16,8 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - **29 color themes** with live preview (Catppuccin, Dracula, Nord, Gruvbox, Solarized, GitHub, Monokai, One Half and more). The whole window follows the theme.
 - **Files panel** with folders, file badges, new file / folder, rename, delete, and drag-and-drop to open.
 - **Git built in**: branch in the top bar, changed files colored in the file tree, added/changed/deleted line markers in the editor, and a Git panel to stage, unstage, discard, commit, pull and push (`Ctrl+Shift+G`). It runs your own `git`, so SSH keys and credentials just work.
-- **Language servers (LSP)**: completions as you type (or `Ctrl+Space`), go to definition (`F12` or `Ctrl/Cmd`+click), hover info, and error / warning squiggles with a problems chip in the status bar (`F8` jumps to the next one). Polyglot finds servers you already have installed (rust-analyzer, pyright / basedpyright, typescript-language-server, gopls, clangd, sourcekit-lsp, jdtls, lua-language-server, zls and about 40 more) and starts each one only when you open a file of its language, stopping it again when the last such file closes. "Language Servers: Show Installed" lists what was found and what to install. Pick a different server or turn one off in `~/.config/polyglot/lsp.json`, e.g. `{ "python": { "command": "pylsp" }, "markdown": false }`.
+- **Language servers (LSP)**: completions as you type (or `Ctrl+Space`), go to definition (`F12` or `Ctrl/Cmd`+click), hover info, error / warning squiggles with a problems chip in the status bar (`F8` jumps to the next one), **rename symbol** (`F2`, across every file the server knows about; other files open unsaved so you can review them) and **format document** (`Shift+Alt+F`, or automatically on `Ctrl/Cmd+S`; turn that off with "Format on Save: Turn On / Off"). If the formatter doesn't answer within two seconds the file is saved as it is. Polyglot finds servers you already have installed (rust-analyzer, pyright / basedpyright, typescript-language-server, gopls, clangd, sourcekit-lsp, jdtls, lua-language-server, zls and about 40 more) and starts each one only when you open a file of its language, stopping it again when the last such file closes. "Language Servers: Show Installed" lists what was found and what to install. Pick a different server or turn one off in `~/.config/polyglot/lsp.json`, e.g. `{ "python": { "command": "pylsp" }, "markdown": false }`.
+- **Remote folders over SSH** (*Remote: Connect to SSH Host…*, the menu, or `polyglot ssh://me@box/~/project`): browse, open, edit, save, create, rename and delete files on another machine, with quick open, find in files (run with the server's `grep`), Git (the server's `git`) and terminals that open a shell on the server. It uses your own `ssh`, so `~/.ssh/config` hosts, keys, the agent and jump hosts work, and nothing is installed on the server. A password can be typed in the dialog instead; it's kept in memory only. On macOS and Linux all of it shares one SSH connection per host. Language servers and Claude Code stay local and are off for remote files.
 - **Tabs** with unsaved-change dots, middle-click to close, drag to reorder.
 - **Split editors**: open panes side by side or stacked (`Ctrl+\`, the split buttons, or a tab's menu), show the same file in two panes with separate cursors and scroll, and drag tabs between panes. Drop a tab on the edge of a pane to split it there; drag the gap between panes to resize.
 - **Find in files** in the background (respects `.gitignore`), with match case, whole word, regex, include filters, and Replace All.
@@ -76,6 +77,8 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 | Move tab to next / previous pane | Ctrl/Cmd+Alt+Right / Left |
 | Suggestions | Ctrl+Space |
 | Go to definition | F12 or Ctrl/Cmd+click |
+| Rename symbol | F2 |
+| Format document | Shift+Alt+F (also on save) |
 | Next problem | F8 |
 
 ## Code layout
@@ -89,9 +92,10 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 - `src/icons.rs` — vector icons
 - `src/claude_cli.rs`, `src/forge.rs`, `src/forge_ui.rs` — the Build a feature window and its pipeline
 - `src/split.rs` — split editor layout (groups, panes, moving tabs), with unit tests
-- `src/lsp.rs` — language server client: server discovery, lazy start/stop, JSON-RPC over stdio, position conversion, snippets
+- `src/remote.rs`, `src/remote_ui.rs` — remote folders over SSH (`ssh://` paths, local-or-remote file calls, the connect dialog)
+- `src/lsp.rs` — language server client: server discovery, lazy start/stop, JSON-RPC over stdio, position conversion, snippets, text edits (formatting, rename)
 
 ## Roadmap
 
-- More LSP: rename, find references, signature help, code actions, formatting
+- More LSP: find references, signature help, code actions, format selection
 - Split editors, minimap, integrated terminal, git status in the explorer

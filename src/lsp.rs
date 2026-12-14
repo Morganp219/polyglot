@@ -1,4 +1,5 @@
-//! Language Server Protocol client: completions, go to definition, hover and diagnostics.
+//! Language Server Protocol client: completions, go to definition, hover, diagnostics,
+//! document formatting and rename symbol.
 //!
 //! Servers are found on the machine (PATH plus the usual install folders) and started
 //! lazily, the first time a file of their language is opened, one per (server, project
@@ -14,6 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use serde::Deserialize;
+use crate::outline::{SymKind, Symbol};
 use serde_json::{json, Value};
 
 /// Files bigger than this are not sent to language servers.
@@ -81,19 +83,26 @@ impl LineIndex {
 
     /// Char index of an LSP position (clamped to the text).
     pub fn to_char(&self, text: &str, p: Pos, enc: Enc) -> usize {
+        self.locate(text, p, enc).1
+    }
+
+    /// (byte offset, char index) of an LSP position (clamped to the text).
+    pub fn locate(&self, text: &str, p: Pos, enc: Enc) -> (usize, usize) {
         let line = (p.line as usize).min(self.starts.len() - 1);
         let (b0, c0) = self.starts[line];
         let b1 = self.starts.get(line + 1).map(|s| s.0 - 1).unwrap_or(text.len());
         let mut units = 0;
         let mut n = 0;
+        let mut b = b0;
         for c in text[b0..b1].chars() {
             if units >= p.character {
                 break;
             }
             units += enc.units(c);
             n += 1;
+            b += c.len_utf8();
         }
-        c0 + n
+        (b, c0 + n)
     }
 
     /// LSP position of a char index.
@@ -164,6 +173,9 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 /// LSP language id for a file, from its extension (or name), falling back to the syntax name.
 pub fn language_id(path: &Path, syntax: &str) -> Option<&'static str> {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if let Some((id, _)) = crate::extensions::language_for(path) {
+        return Some(id);
+    }
     if name == "dockerfile" || name.starts_with("dockerfile.") {
         return Some("dockerfile");
     }
@@ -242,7 +254,7 @@ pub fn language_id(path: &Path, syntax: &str) -> Option<&'static str> {
         "Swift" => "swift",
         "Ruby" => "ruby",
         "Bourne Again Shell (bash)" => "shellscript",
-        _ => return None,
+        other => return crate::extensions::language_for_grammar(other),
     })
 }
 
@@ -525,10 +537,24 @@ pub struct CompletionItem {
     pub preselect: bool,
 }
 
+/// A text edit from a server: replace `range` with the text.
+pub type TextEdit = (Range, String);
+
 pub enum Event {
     Completion { path: PathBuf, at: usize, items: Vec<CompletionItem>, incomplete: bool, enc: Enc },
     Definition { locations: Vec<(PathBuf, Pos)>, enc: Enc },
     Hover { path: PathBuf, at: usize, text: String },
+    /// Answer to [`Lsp::format`] for the text with hash `hash`. `error` is set when the
+    /// server could not format (a syntax error, no formatter installed, ...).
+    Format { path: PathBuf, hash: u64, edits: Vec<TextEdit>, enc: Enc, error: Option<String> },
+    /// Answer to [`Lsp::prepare_rename`]: the range of the symbol (`None` means the server
+    /// left it to the editor) and the name to suggest, or `error` when it can't be renamed.
+    PrepareRename { path: PathBuf, at: usize, range: Option<Range>, placeholder: Option<String>, enc: Enc, error: Option<String> },
+    /// Answer to [`Lsp::rename`]: edits per file.
+    Rename { name: String, changes: Vec<(PathBuf, Vec<TextEdit>)>, enc: Enc },
+    /// Document symbols for the outline. `col` is still in the server's units (see `enc`);
+    /// `key` is the text hash the request was made for.
+    Symbols { path: PathBuf, key: u64, symbols: Vec<Symbol>, enc: Enc },
     Message(String),
 }
 
@@ -537,6 +563,10 @@ enum Req {
     Completion { path: PathBuf, at: usize },
     Definition,
     Hover { path: PathBuf, at: usize },
+    Format { path: PathBuf, hash: u64 },
+    PrepareRename { path: PathBuf, at: usize },
+    Rename { name: String },
+    Symbols { path: PathBuf, key: u64 },
 }
 
 enum Incoming {
@@ -560,6 +590,10 @@ struct Server {
     has_hover: bool,
     has_definition: bool,
     has_completion: bool,
+    has_formatting: bool,
+    has_rename: bool,
+    has_prepare_rename: bool,
+    has_symbols: bool,
 }
 
 impl Server {
@@ -641,6 +675,13 @@ impl Lsp {
             let (cmd, args) = entry.as_ref()?;
             let path = if Path::new(cmd).is_absolute() { Some(PathBuf::from(cmd)) } else { which(cmd, &self.dirs) };
             return path.map(|p| ServerSpec { name: cmd.rsplit('/').next().unwrap_or(cmd).to_string(), cmd: p, args: args.clone() });
+        }
+        // Then a server an extension provides.
+        if let Some((cmd, args)) = crate::extensions::server_for(lang) {
+            let path = if Path::new(&cmd).is_absolute() { Some(PathBuf::from(&cmd)) } else { which(&cmd, &self.dirs) };
+            if let Some(p) = path {
+                return Some(ServerSpec { name: cmd.rsplit('/').next().unwrap_or(&cmd).to_string(), cmd: p, args });
+            }
         }
         for cand in candidates(lang) {
             let mut path = which(cand.bin, &self.dirs);
@@ -746,6 +787,10 @@ impl Lsp {
             has_hover: true,
             has_definition: true,
             has_completion: true,
+            has_formatting: false,
+            has_rename: false,
+            has_prepare_rename: false,
+            has_symbols: true,
         };
         let root_uri = path_to_uri(&root);
         let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
@@ -758,7 +803,12 @@ impl Lsp {
             "capabilities": {
                 "general": { "positionEncodings": ["utf-8", "utf-16"] },
                 "window": { "workDoneProgress": true, "showMessage": {} },
-                "workspace": { "configuration": true, "workspaceFolders": true, "applyEdit": false },
+                "workspace": {
+                    "configuration": true,
+                    "workspaceFolders": true,
+                    "applyEdit": false,
+                    "workspaceEdit": { "documentChanges": true, "resourceOperations": [] }
+                },
                 "textDocument": {
                     "synchronization": { "didSave": true, "willSave": false, "dynamicRegistration": false },
                     "completion": {
@@ -774,6 +824,9 @@ impl Lsp {
                     },
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "definition": { "linkSupport": true },
+                    "formatting": { "dynamicRegistration": false },
+                    "rename": { "dynamicRegistration": false, "prepareSupport": true },
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true, "symbolKind": { "valueSet": (1..=26).collect::<Vec<u32>>() } },
                     "publishDiagnostics": { "relatedInformation": false }
                 }
             }
@@ -803,21 +856,14 @@ impl Lsp {
     /// Keep the server's copy of a document in step. Call every frame for the visible
     /// document; it opens it (starting a server if needed) or sends changes.
     pub fn sync(&mut self, path: &Path, syntax: &str, text: &str, hash: u64, workspace: Option<&Path>) {
-        if text.len() > MAX_LSP_BYTES {
+        // Language servers run locally and can't see files on another machine.
+        if text.len() > MAX_LSP_BYTES || crate::remote::is_remote(path) {
             return;
         }
         let lang = language_id(path, syntax);
-        if let Some(d) = self.docs.get_mut(path) {
+        if let Some(d) = self.docs.get(path) {
             if Some(d.lang) == lang {
-                if d.hash != hash {
-                    d.hash = hash;
-                    d.version += 1;
-                    let (sid, v) = (d.server, d.version);
-                    self.notify(sid, "textDocument/didChange", json!({
-                        "textDocument": { "uri": path_to_uri(path), "version": v },
-                        "contentChanges": [{ "text": text }]
-                    }));
-                }
+                self.send_changes(path, text, hash);
                 return;
             }
             self.close(path);
@@ -839,6 +885,22 @@ impl Lsp {
             "textDocument": { "uri": path_to_uri(path), "languageId": lang, "version": 1, "text": text }
         }));
         self.docs.insert(path.to_path_buf(), OpenDoc { server: sid, lang, version: 1, hash });
+    }
+
+    /// Send the text to the server if it changed since it was last sent, so a request
+    /// made right after an edit (in the same frame) sees the edit.
+    fn send_changes(&mut self, path: &Path, text: &str, hash: u64) {
+        let Some(d) = self.docs.get_mut(path) else { return };
+        if d.hash == hash {
+            return;
+        }
+        d.hash = hash;
+        d.version += 1;
+        let (sid, v) = (d.server, d.version);
+        self.notify(sid, "textDocument/didChange", json!({
+            "textDocument": { "uri": path_to_uri(path), "version": v },
+            "contentChanges": [{ "text": text }]
+        }));
     }
 
     pub fn saved(&mut self, path: &Path) {
@@ -972,6 +1034,73 @@ impl Lsp {
         true
     }
 
+    /// Whether the file's server is up and can format documents.
+    pub fn can_format(&self, path: &Path) -> bool {
+        self.doc_server(path).map(|(_, s)| s.ready && s.has_formatting).unwrap_or(false)
+    }
+
+    /// Whether the file's server is up and can rename symbols.
+    pub fn can_rename(&self, path: &Path) -> bool {
+        self.doc_server(path).map(|(_, s)| s.ready && s.has_rename).unwrap_or(false)
+    }
+
+    /// Ask for the edits that format the whole document. The answer is an [`Event::Format`]
+    /// carrying `hash`, so edits for a text that has changed since can be dropped.
+    pub fn format(&mut self, path: &Path, text: &str, hash: u64, tab_size: usize, insert_spaces: bool) -> bool {
+        if !self.can_format(path) {
+            return false;
+        }
+        self.send_changes(path, text, hash);
+        let sid = self.docs[path].server;
+        let params = json!({
+            "textDocument": { "uri": path_to_uri(path) },
+            "options": {
+                "tabSize": tab_size,
+                "insertSpaces": insert_spaces,
+                "trimTrailingWhitespace": true,
+                "insertFinalNewline": true,
+                "trimFinalNewlines": true
+            }
+        });
+        self.request(sid, "textDocument/formatting", params, Req::Format { path: path.to_path_buf(), hash });
+        true
+    }
+
+    /// Check that the symbol at `at` can be renamed and get its range. Returns false when the
+    /// server has no such check; the editor then uses the word under the cursor.
+    pub fn prepare_rename(&mut self, path: &Path, text: &str, hash: u64, at: usize) -> bool {
+        if !self.can_rename(path) || !self.doc_server(path).map(|(_, s)| s.has_prepare_rename).unwrap_or(false) {
+            return false;
+        }
+        self.send_changes(path, text, hash);
+        let Some((sid, params)) = self.position_params(path, text, at) else { return false };
+        self.request(sid, "textDocument/prepareRename", params, Req::PrepareRename { path: path.to_path_buf(), at });
+        true
+    }
+
+    /// Rename the symbol at `at` everywhere. The answer is an [`Event::Rename`].
+    pub fn rename(&mut self, path: &Path, text: &str, hash: u64, at: usize, name: &str) -> bool {
+        if !self.can_rename(path) {
+            return false;
+        }
+        self.send_changes(path, text, hash);
+        let Some((sid, mut params)) = self.position_params(path, text, at) else { return false };
+        params["newName"] = json!(name);
+        self.request(sid, "textDocument/rename", params, Req::Rename { name: name.to_string() });
+        true
+    }
+
+    /// Ask for a file's symbols (for languages Polyglot has no grammar for). False if the
+    /// file has no server or the server doesn't do symbols.
+    pub fn document_symbols(&mut self, path: &Path, key: u64) -> bool {
+        let Some((sid, s)) = self.doc_server(path) else { return false };
+        if !s.has_symbols {
+            return false;
+        }
+        self.request(sid, "textDocument/documentSymbol", json!({ "textDocument": { "uri": path_to_uri(path) } }), Req::Symbols { path: path.to_path_buf(), key });
+        true
+    }
+
     /// Handle everything the servers sent since the last frame.
     pub fn poll(&mut self) -> Vec<Event> {
         let mut events = vec![];
@@ -1023,10 +1152,26 @@ impl Lsp {
                 let Some(id) = id.as_i64() else { return };
                 let Some(req) = self.pending.remove(&(sid, id)) else { return };
                 let result = &v["result"];
-                if v.get("error").is_some() && !matches!(req, Req::Initialize) {
-                    return;
-                }
                 let enc = self.servers.get(&sid).map(|s| s.enc).unwrap_or(Enc::Utf16);
+                if let Some(err) = v.get("error") {
+                    let msg = err["message"].as_str().unwrap_or("request failed").lines().next().unwrap_or_default().to_string();
+                    match req {
+                        Req::Initialize => {}
+                        Req::Format { path, hash } => {
+                            events.push(Event::Format { path, hash, edits: vec![], enc, error: Some(msg) });
+                            return;
+                        }
+                        Req::PrepareRename { path, at } => {
+                            events.push(Event::PrepareRename { path, at, range: None, placeholder: None, enc, error: Some(msg) });
+                            return;
+                        }
+                        Req::Rename { .. } => {
+                            events.push(Event::Message(format!("Rename failed: {msg}")));
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
                 match req {
                     Req::Initialize => self.initialized(sid, &v, events),
                     Req::Completion { path, at } => {
@@ -1062,6 +1207,28 @@ impl Lsp {
                         let text = hover_text(&result["contents"]);
                         events.push(Event::Hover { path, at, text });
                     }
+                    Req::Format { path, hash } => {
+                        let edits = parse_text_edits(result);
+                        events.push(Event::Format { path, hash, edits, enc, error: None });
+                    }
+                    Req::PrepareRename { path, at } => {
+                        // Range | { range, placeholder } | { defaultBehavior } | null
+                        let (range, placeholder, error) = if result.is_null() {
+                            (None, None, Some("This element can't be renamed".to_string()))
+                        } else if let Some(r) = range_from_json(result) {
+                            (Some(r), None, None)
+                        } else {
+                            (range_from_json(&result["range"]), result["placeholder"].as_str().map(str::to_string), None)
+                        };
+                        events.push(Event::PrepareRename { path, at, range, placeholder, enc, error });
+                    }
+                    Req::Rename { name } => {
+                        events.push(Event::Rename { name, changes: parse_workspace_edit(result), enc });
+                    }
+                    Req::Symbols { path, key } => {
+                        let symbols = parse_symbols(result);
+                        events.push(Event::Symbols { path, key, symbols, enc });
+                    }
                 }
             }
             _ => {}
@@ -1094,6 +1261,10 @@ impl Lsp {
         s.has_completion = on(&caps["completionProvider"]);
         s.has_hover = on(&caps["hoverProvider"]);
         s.has_definition = on(&caps["definitionProvider"]);
+        s.has_formatting = on(&caps["documentFormattingProvider"]);
+        s.has_rename = on(&caps["renameProvider"]);
+        s.has_prepare_rename = caps["renameProvider"]["prepareProvider"].as_bool() == Some(true);
+        s.has_symbols = on(&caps["documentSymbolProvider"]);
         s.ready = true;
         let _ = s.out.send(serde_json::to_vec(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} })).unwrap_or_default());
         for m in std::mem::take(&mut s.queue) {
@@ -1250,6 +1421,65 @@ fn hover_text(c: &Value) -> String {
 
 /// Expand an LSP snippet to plain text. Returns the text and the selection to place
 /// (the first tab stop or placeholder, else `$0`, else the end), in chars.
+/// `DocumentSymbol[]` (a tree) or `SymbolInformation[]` (flat, nested here by range)
+/// into the outline's flat list. Columns stay in the server's units.
+pub fn parse_symbols(v: &Value) -> Vec<Symbol> {
+    let Some(list) = v.as_array() else { return vec![] };
+    let mut out = vec![];
+    if list.iter().any(|x| x.get("location").is_some()) {
+        let mut flat: Vec<(Range, Range, String, SymKind)> = list
+            .iter()
+            .filter_map(|x| {
+                let r = range_from_json(&x["location"]["range"])?;
+                Some((r, r, x["name"].as_str()?.to_string(), SymKind::from_lsp(x["kind"].as_u64().unwrap_or(0))))
+            })
+            .collect();
+        flat.sort_by_key(|f| (f.0 .0.line, f.0 .0.character, std::cmp::Reverse(f.0 .1.line)));
+        let mut stack: Vec<usize> = vec![];
+        for (range, sel, name, kind) in flat {
+            while let Some(&top) = stack.last() {
+                let t: &Symbol = &out[top];
+                if t.end_line >= range.1.line as usize && t.start_line <= range.0.line as usize && !(t.start_line == range.0.line as usize && t.end_line == range.1.line as usize) {
+                    break;
+                }
+                stack.pop();
+            }
+            out.push(lsp_symbol(name, kind, range, sel, stack.len() as u16, stack.last().copied()));
+            stack.push(out.len() - 1);
+        }
+    } else {
+        fn add(out: &mut Vec<Symbol>, x: &Value, depth: u16, parent: Option<usize>) {
+            if out.len() >= 20_000 {
+                return;
+            }
+            let (Some(range), Some(name)) = (range_from_json(&x["range"]), x["name"].as_str()) else { return };
+            let sel = range_from_json(&x["selectionRange"]).unwrap_or(range);
+            out.push(lsp_symbol(name.to_string(), SymKind::from_lsp(x["kind"].as_u64().unwrap_or(0)), range, sel, depth, parent));
+            let me = out.len() - 1;
+            for c in x["children"].as_array().into_iter().flatten() {
+                add(out, c, depth + 1, Some(me));
+            }
+        }
+        for x in list {
+            add(&mut out, x, 0, None);
+        }
+    }
+    out
+}
+
+fn lsp_symbol(name: String, kind: SymKind, range: Range, sel: Range, depth: u16, parent: Option<usize>) -> Symbol {
+    Symbol {
+        name: name.split_whitespace().collect::<Vec<_>>().join(" "),
+        kind,
+        depth,
+        parent,
+        start_line: range.0.line as usize,
+        end_line: (range.1.line as usize).max(range.0.line as usize),
+        line: sel.0.line as usize,
+        col: sel.0.character as usize,
+    }
+}
+
 pub fn expand_snippet(s: &str) -> (String, (usize, usize)) {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
@@ -1353,6 +1583,99 @@ fn parse_snippet(c: &[char], i: &mut usize, out: &mut String, stops: &mut Vec<(u
     }
 }
 
+// ------------------------------------------------------------------ text edits
+
+fn parse_text_edits(v: &Value) -> Vec<TextEdit> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| Some((range_from_json(&e["range"])?, e["newText"].as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Edits per file from a WorkspaceEdit (`documentChanges` or `changes`). File operations
+/// (create, rename, delete) are left out: Polyglot doesn't announce support for them.
+pub fn parse_workspace_edit(v: &Value) -> Vec<(PathBuf, Vec<TextEdit>)> {
+    let mut out: Vec<(PathBuf, Vec<TextEdit>)> = vec![];
+    let mut add = |uri: Option<&str>, edits: &Value| {
+        let Some(path) = uri.and_then(uri_to_path) else { return };
+        let edits = parse_text_edits(edits);
+        if edits.is_empty() {
+            return;
+        }
+        match out.iter_mut().find(|(p, _)| *p == path) {
+            Some((_, list)) => list.extend(edits),
+            None => out.push((path, edits)),
+        }
+    };
+    if let Some(dc) = v["documentChanges"].as_array() {
+        for c in dc.iter().filter(|c| c.get("kind").is_none()) {
+            add(c["textDocument"]["uri"].as_str(), &c["edits"]);
+        }
+    } else if let Some(ch) = v["changes"].as_object() {
+        for (uri, edits) in ch {
+            add(Some(uri), edits);
+        }
+    }
+    out
+}
+
+/// A replaced span of the old text (char indices) and the length of what replaced it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub new_len: usize,
+}
+
+/// Apply LSP text edits (all relative to `text`) and return the new text plus the spans
+/// that changed, in order. Edits at the same position keep their order; an edit that
+/// overlaps an earlier one is dropped.
+pub fn apply_text_edits(text: &str, edits: &[TextEdit], enc: Enc) -> (String, Vec<Span>) {
+    let li = LineIndex::new(text);
+    let mut located: Vec<((usize, usize), (usize, usize), &str)> = edits
+        .iter()
+        .map(|((a, b), t)| {
+            let s = li.locate(text, *a, enc);
+            let e = li.locate(text, *b, enc);
+            (s, if e.0 < s.0 { s } else { e }, t.as_str())
+        })
+        .collect();
+    located.sort_by_key(|(s, _, _)| s.0);
+    let mut out = String::with_capacity(text.len());
+    let mut spans = vec![];
+    let mut at = 0; // bytes of `text` copied so far
+    for ((sb, sc), (eb, ec), t) in located {
+        if sb < at {
+            continue;
+        }
+        out.push_str(&text[at..sb]);
+        out.push_str(t);
+        at = eb;
+        spans.push(Span { start: sc, end: ec, new_len: t.chars().count() });
+    }
+    out.push_str(&text[at..]);
+    (out, spans)
+}
+
+/// Where a char index of the old text ends up after `spans` were applied. A position
+/// inside a replaced span has no exact place: `None`.
+pub fn map_through(spans: &[Span], ci: usize) -> Option<usize> {
+    let mut shift: isize = 0;
+    for s in spans {
+        if s.end <= ci && !(s.start == s.end && s.start == ci) {
+            shift += s.new_len as isize - (s.end - s.start) as isize;
+        } else if s.start < ci {
+            return None;
+        } else {
+            break;
+        }
+    }
+    Some((ci as isize + shift).max(0) as usize)
+}
+
 // ------------------------------------------------------------------ applying a completion
 
 /// Insert a completion item into `text`. `cursor` is where the cursor is now and `anchor`
@@ -1399,6 +1722,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn document_symbols_tree_and_flat() {
+        let r = |l1: u32, l2: u32| json!({ "start": { "line": l1, "character": 2 }, "end": { "line": l2, "character": 0 } });
+        let tree = json!([{ "name": "Mod", "kind": 2, "range": r(0, 9), "selectionRange": r(0, 0),
+            "children": [{ "name": "go", "kind": 12, "range": r(2, 4), "selectionRange": r(2, 2) }] }]);
+        let s = parse_symbols(&tree);
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[1].name.as_str(), s[1].depth, s[1].parent, s[1].kind), ("go", 1, Some(0), SymKind::Function));
+        let flat = json!([
+            { "name": "A", "kind": 5, "location": { "uri": "file:///x", "range": r(0, 5) } },
+            { "name": "m", "kind": 6, "location": { "uri": "file:///x", "range": r(1, 2) } },
+            { "name": "B", "kind": 5, "location": { "uri": "file:///x", "range": r(6, 7) } }
+        ]);
+        let s = parse_symbols(&flat);
+        let got: Vec<(&str, u16)> = s.iter().map(|x| (x.name.as_str(), x.depth)).collect();
+        assert_eq!(got, vec![("A", 0), ("m", 1), ("B", 0)]);
+    }
+
+    #[test]
     fn snippets() {
         assert_eq!(expand_snippet("foo($0)"), ("foo()".into(), (4, 4)));
         assert_eq!(expand_snippet("foo(${1:a}, ${2:b})$0"), ("foo(a, b)".into(), (4, 5)));
@@ -1422,6 +1763,62 @@ mod tests {
         assert_eq!(li.to_pos(t, 2, Enc::Utf8), Pos { line: 0, character: 3 });
         assert_eq!(li.to_pos(t, 9, Enc::Utf16), Pos { line: 2, character: 0 });
         assert_eq!(li.line_end(6, t.chars().count()), 8);
+    }
+
+    fn edit(l0: u32, c0: u32, l1: u32, c1: u32, t: &str) -> TextEdit {
+        ((Pos { line: l0, character: c0 }, Pos { line: l1, character: c1 }), t.to_string())
+    }
+
+    #[test]
+    fn text_edits() {
+        let t = "fn  main(){\nlet x=1;\n}";
+        // Given out of order, two inserts at the same place keep their order
+        let edits = vec![
+            edit(1, 0, 1, 0, "    "),
+            edit(0, 2, 0, 4, " "),
+            edit(1, 5, 1, 6, " = "),
+            edit(0, 10, 0, 10, " "),
+            edit(1, 0, 1, 0, ""),
+        ];
+        let (out, spans) = apply_text_edits(t, &edits, Enc::Utf16);
+        assert_eq!(out, "fn main() {\n    let x = 1;\n}");
+        assert_eq!(spans.len(), 5);
+        // Cursor after "let x=1;" (line 1 col 8 -> char 20) moves to after "let x = 1;"
+        assert_eq!(map_through(&spans, 20), Some(26));
+        // A cursor inside the replaced "  " has no exact place
+        assert_eq!(map_through(&spans, 3), None);
+        // Cursor at the very start stays
+        assert_eq!(map_through(&spans, 0), Some(0));
+        // Non-ASCII columns are counted in the server's units
+        let t = "let é😀=1";
+        let (out, _) = apply_text_edits(t, &[edit(0, 7, 0, 8, " = ")], Enc::Utf16);
+        assert_eq!(out, "let é😀 = 1");
+        let (out, _) = apply_text_edits(t, &[edit(0, 10, 0, 11, " = ")], Enc::Utf8);
+        assert_eq!(out, "let é😀 = 1");
+        // Overlapping edits: the later one is dropped
+        let (out, _) = apply_text_edits("abcdef", &[edit(0, 0, 0, 3, "X"), edit(0, 2, 0, 4, "Y")], Enc::Utf16);
+        assert_eq!(out, "Xdef");
+    }
+
+    #[test]
+    fn workspace_edits() {
+        let v = json!({ "documentChanges": [
+            { "textDocument": { "uri": "file:///p/a.rs", "version": 3 }, "edits": [
+                { "range": { "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 6 } }, "newText": "bar" }
+            ] },
+            { "kind": "rename", "oldUri": "file:///p/x.rs", "newUri": "file:///p/y.rs" },
+            { "textDocument": { "uri": "file:///p/b.rs", "version": null }, "edits": [
+                { "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 3 } }, "newText": "bar", "annotationId": "x" }
+            ] }
+        ] });
+        let w = parse_workspace_edit(&v);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].0, PathBuf::from("/p/a.rs"));
+        assert_eq!(w[1].1, vec![edit(2, 0, 2, 3, "bar")]);
+        let v = json!({ "changes": { "file:///p/a.rs": [
+            { "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }, "newText": "z" }
+        ] } });
+        assert_eq!(parse_workspace_edit(&v), vec![(PathBuf::from("/p/a.rs"), vec![edit(0, 0, 0, 1, "z")])]);
     }
 
     #[test]
@@ -1533,6 +1930,37 @@ mod tests {
             wait(&mut lsp, 30, Box::new(|_, ev| if let Event::Definition { locations, .. } = ev { locs = locations.clone(); true } else { false }));
             eprintln!("  definition: {:?}", locs);
             assert_eq!(locs.first().map(|l| l.1.line), Some(if lang == "rust" { 0 } else { 1 }), "{lang}: definition");
+            // Rename the helper from its call site: the definition and the call change.
+            assert!(lsp.can_rename(&path), "{lang}: no rename");
+            if lsp.prepare_rename(&path, text, 1, at) {
+                let mut ok = None;
+                wait(&mut lsp, 30, Box::new(|_, ev| if let Event::PrepareRename { range, placeholder, error, .. } = ev { ok = Some((range.is_some() || placeholder.is_some(), error.clone())); true } else { false }));
+                eprintln!("  prepareRename: {ok:?}");
+                assert_eq!(ok.map(|o| o.1), Some(None), "{lang}: prepareRename");
+            }
+            assert!(lsp.rename(&path, text, 1, at, "assist"));
+            let mut renamed = None;
+            wait(&mut lsp, 30, Box::new(|_, ev| if let Event::Rename { changes, enc, .. } = ev { renamed = Some((changes.clone(), *enc)); true } else { false }));
+            let (changes, enc) = renamed.expect("no rename answer");
+            let (_, edits) = changes.iter().find(|(p, _)| p.ends_with(file)).expect("no edits for the file");
+            let (out, _) = apply_text_edits(text, edits, enc);
+            eprintln!("  rename: {} edits", edits.len());
+            assert_eq!(out.matches("assist").count(), 2, "{lang}: rename gave {out:?}");
+            assert!(!out.contains("helper"), "{lang}: rename gave {out:?}");
+            // Formatting (pyright has none; rust-analyzer runs rustfmt)
+            if lsp.can_format(&path) {
+                let messy = "fn  main( ){let x=1;\nprintln!(\"{}\",x);}\n";
+                assert!(lsp.format(&path, messy, 2, 4, true));
+                let mut got = None;
+                wait(&mut lsp, 60, Box::new(|_, ev| if let Event::Format { edits, enc, error, hash, .. } = ev { got = Some((edits.clone(), *enc, error.clone(), *hash)); true } else { false }));
+                let (edits, enc, error, hash) = got.expect("no format answer");
+                assert_eq!((error, hash), (None, 2));
+                let (out, _) = apply_text_edits(messy, &edits, enc);
+                eprintln!("  format: {out:?}");
+                assert_eq!(out, "fn main() {\n    let x = 1;\n    println!(\"{}\", x);\n}\n");
+            } else {
+                eprintln!("  format: not supported by this server");
+            }
             lsp.close(&path);
             assert!(lsp.running().is_empty(), "{lang}: server not stopped");
         }

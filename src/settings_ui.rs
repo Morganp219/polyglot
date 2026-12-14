@@ -50,6 +50,7 @@ fn defs() -> Vec<Def> {
         Def { section: "Editor", title: "Minimap", desc: "Show a zoomed-out view of the file beside the editor.", keywords: "overview scrollbar", kind: Kind::Bool(|s| &mut s.minimap) },
         Def { section: "Editor", title: "Relative Line Numbers", desc: "Number lines by their distance from the cursor line, so counts like 5j are easy to read off.", keywords: "gutter rnu relativenumber", kind: Kind::Bool(|s| &mut s.relative_line_numbers) },
         Def { section: "Appearance", title: "Color Theme", desc: "Colors for the editor and the whole window.", keywords: "dark light colors", kind: Kind::Theme },
+        Def { section: "Editor", title: "Breadcrumbs", desc: "Show the file > class > function path above the editor.", keywords: "outline path symbols", kind: Kind::Bool(|s| &mut s.breadcrumbs) },
         Def { section: "Appearance", title: "Show Side Bar", desc: "Show the Files / Search / Git card on the left.", keywords: "explorer sidebar panel", kind: Kind::Bool(|s| &mut s.show_sidebar) },
         Def { section: "Files", title: "Auto Save", desc: "Save files shortly after you stop typing.", keywords: "autosave save", kind: Kind::Bool(|s| &mut s.auto_save) },
         Def {
@@ -59,6 +60,7 @@ fn defs() -> Vec<Def> {
             keywords: "vi modal keys normal insert visual",
             kind: Kind::Bool(|s| &mut s.vim_mode),
         },
+        Def { section: "Files", title: "Format on Save", desc: "Format the file with its language server when you save it.", keywords: "formatter prettier rustfmt", kind: Kind::Bool(|s| &mut s.format_on_save) },
         Def { section: "Language Servers", title: "Language Servers", desc: "Completions, hover, go to definition and problems from language servers installed on this computer. Overrides go in ~/.config/polyglot/lsp.json.", keywords: "lsp completion intellisense diagnostics", kind: Kind::Bool(|s| &mut s.lsp) },
         Def { section: "Claude Code", title: "Permission Mode", desc: "What Claude Code may do without asking.", keywords: "claude ai agent", kind: Kind::ClaudeMode },
         Def { section: "Claude Code", title: "Path to claude", desc: "Leave empty to find the claude command automatically.", keywords: "claude cli binary", kind: Kind::Path(|s| &mut s.claude_path, "found automatically") },
