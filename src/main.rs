@@ -27,6 +27,7 @@ mod terminal;
 mod lsp;
 mod remote;
 mod remote_ui;
+mod live_server;
 mod workspace;
 mod vim;
 mod keymap;
