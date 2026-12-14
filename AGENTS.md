@@ -28,6 +28,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/syntax_tree.rs` — Tree-sitter structure (folding ranges on a background thread, expand/shrink selection); highlighting stays on syntect. Parsers are created on first use and trees are not kept, to keep memory low
 - `src/workspace.rs` — folder tree, file index, background search
 - `src/edit_ops.rs` — pure text operations, unit tested
+- `src/multi_cursor.rs` — multiple cursors (pure, unit tested). The TextEdit keeps the primary cursor; extra cursors live in egui memory per view, and while there are any, `app.rs` takes typing/movement/clipboard keys away from the TextEdit and applies them to every cursor
 - `src/icons.rs` — vector icons drawn with the painter
 - `src/claude_cli.rs` — runs the user's `claude` (Claude Code) headless and parses its stream-json events
 - `src/forge.rs` + `src/forge_ui.rs` — "Build a feature": describe a feature, Claude Code writes it into Polyglot's own source on a `feature/<slug>` branch, Polyglot rebuilds, commits and restarts into the new build; undo is `git revert` + rebuild. History lives in `.git/polyglot-features.json` of the source checkout
