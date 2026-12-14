@@ -36,6 +36,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/split.rs` — editor groups (split panes): a tree of rows/columns; tabs point at `App::docs` indices, each group has its own view id per document
 - `src/minimap.rs` — minimap beside the editor (draws only visible lines; line tops come from the editor's own layout)
 - `src/lsp.rs` — language server client (servers start lazily per language and project root; `cargo test --release -- --ignored` runs it against installed servers)
+- `src/devices.rs` — iOS / Android simulators panel: lists and boots simulators (`xcrun simctl`) and emulators (Android SDK `emulator` + `adb`), polls the device screen into a texture, forwards taps/swipes/typing on Android via `adb shell input`, and builds + runs the open project (Xcode, Gradle, Flutter, React Native, Expo, Capacitor) as a `/bin/sh` script in its own process group. Test without Xcode or an SDK by putting fake `xcrun`/`adb`/`emulator` scripts on PATH / `ANDROID_HOME`
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 
 ## Build, test, run

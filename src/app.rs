@@ -44,11 +44,15 @@ pub struct Settings {
     /// Polyglot's own source checkout, used by "Build a feature".
     pub forge_source: Option<PathBuf>,
     pub show_claude: bool,
+    /// The iOS / Android simulators panel.
+    pub show_devices: bool,
     pub claude_mode: claude::Mode,
     pub claude_path: Option<String>,
     pub minimap: bool,
     /// Language servers for completions, go to definition, hover and diagnostics.
     pub lsp: bool,
+    /// Format the file with its language server when saving (File: Save).
+    pub format_on_save: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -64,10 +68,12 @@ impl Default for Settings {
             auto_save: false,
             forge_source: None,
             show_claude: false,
+            show_devices: false,
             claude_mode: claude::Mode::Ask,
             claude_path: None,
             minimap: true,
             lsp: true,
+            format_on_save: true,
         }
     }
 }
@@ -189,9 +195,11 @@ enum Cmd {
     ToggleTerminal, NewTerminal, KillTerminal, ClearTerminal,
     ShowGit, GitCommit, GitPull, GitPush, GitRefresh, GitStageAll,
     BuildFeature,
+    ToggleDevices, DevicesStop,
     SplitRight, SplitDown, JoinGroups, FocusNextGroup, FocusGroup1, FocusGroup2, FocusGroup3, MoveToNextGroup, MoveToPrevGroup,
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
     AddNextOccurrence, SelectAllOccurrences, AddCursorAbove, AddCursorBelow, CursorsAtLineEnds, UndoCursor,
+    FormatDocument, ToggleFormatOnSave, RenameSymbol,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -239,6 +247,8 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::ClearTerminal, "Terminal: Clear", None),
     (Cmd::FindInFiles, "Search: Find in Files", sc(CMD_SHIFT, Key::F)),
     (Cmd::BuildFeature, "Polyglot: Build a Feature…", sc(CMD_SHIFT, Key::B)),
+    (Cmd::ToggleDevices, "Devices: Toggle iOS / Android Simulators", sc(CMD_SHIFT, Key::D)),
+    (Cmd::DevicesStop, "Devices: Stop the Running App", None),
     (Cmd::ShowExplorer, "View: Show Explorer", sc(CMD_SHIFT, Key::E)),
     (Cmd::ShowGit, "Git: Show Changes", sc(CMD_SHIFT, Key::G)),
     (Cmd::SaveAs, "File: Save As…", sc(CMD_SHIFT, Key::S)),
@@ -299,6 +309,9 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::Quit, "File: Quit", sc(CMD, Key::Q)),
     (Cmd::GotoDefinition, "Go to Definition", sc(NONE, Key::F12)),
     (Cmd::NextProblem, "Go to Next Problem", sc(NONE, Key::F8)),
+    (Cmd::RenameSymbol, "Rename Symbol", sc(NONE, Key::F2)),
+    (Cmd::FormatDocument, "Format Document", sc(ALT_SHIFT, Key::F)),
+    (Cmd::ToggleFormatOnSave, "Format on Save: Turn On / Off", None),
     (Cmd::LspServers, "Language Servers: Show Installed", None),
     (Cmd::LspRestart, "Language Servers: Restart", None),
     (Cmd::ToggleLsp, "Language Servers: Turn On / Off", None),
@@ -449,6 +462,7 @@ pub struct App {
     pending_cmds: Vec<Cmd>,
     pending_open: Vec<PathBuf>,
     claude: ClaudePanel,
+    devices: crate::devices::Devices,
     term: Terminal,
     git: GitPanel,
     forge: ForgeWindow,
@@ -456,6 +470,36 @@ pub struct App {
     lsp: Lsp,
     completion: Option<Completion>,
     hover: HoverState,
+    /// A format request in flight (Format Document, or format on save).
+    formatting: Option<PendingFormat>,
+    /// The rename box (F2).
+    rename: Option<RenameBox>,
+}
+
+/// Formatting waits for the language server; saving waits for formatting, but not forever.
+struct PendingFormat {
+    path: PathBuf,
+    /// Hash of the text the edits are for. If the text changed meanwhile they are dropped.
+    hash: u64,
+    since: f64,
+    then_save: bool,
+}
+/// How long a save waits for the formatter before saving the file as it is.
+const FORMAT_TIMEOUT: f64 = 2.0;
+
+/// The inline box for Rename Symbol, under the symbol.
+struct RenameBox {
+    /// Editor view it belongs to, see `App::view_id`.
+    view: Id,
+    path: PathBuf,
+    /// Cursor position the rename is for (char index).
+    at: usize,
+    /// Symbol range (chars), placed when the server answered prepareRename.
+    start: usize,
+    original: String,
+    name: String,
+    waiting: bool,
+    focus: bool,
 }
 
 /// The suggestion list under the cursor.
@@ -564,6 +608,7 @@ impl App {
             pending_cmds: vec![],
             pending_open: vec![],
             claude,
+            devices: crate::devices::Devices::default(),
             term: Terminal::default(),
             git: GitPanel::default(),
             forge: ForgeWindow::default(),
@@ -571,6 +616,8 @@ impl App {
             lsp: Lsp::new(cc.egui_ctx.clone()),
             completion: None,
             hover: HoverState::default(),
+            formatting: None,
+            rename: None,
         };
         let folder = start.folder.clone().or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir())).or_else(|| std::env::current_dir().ok());
         if let Some(f) = &start.file {
@@ -697,6 +744,15 @@ impl App {
         self.set_active(Some(self.docs.len() - 1));
     }
 
+    fn device_actions(&mut self, actions: Vec<crate::devices::Action>) {
+        for a in actions {
+            match a {
+                crate::devices::Action::Hide => self.settings.show_devices = false,
+                crate::devices::Action::Toast(t) => self.notify(t),
+            }
+        }
+    }
+
     fn save(&mut self, i: usize, save_as: bool) -> bool {
         let need_path = save_as || self.docs[i].path.is_none();
         if need_path {
@@ -722,6 +778,7 @@ impl App {
                 d.saved = Saved::of(&d.text);
                 self.git.last = 0.0;
                 self.lsp.saved(&path);
+                self.devices.saved(&path);
                 if need_path {
                     if let Some(ws) = &mut self.ws {
                         ws.refresh();
@@ -858,7 +915,9 @@ impl App {
             }
             Cmd::Save => {
                 if let Some(i) = self.active() {
-                    if self.save(i, false) {
+                    // Format first when the file's language server can; the save follows its answer.
+                    let fmt = self.settings.lsp && self.settings.format_on_save && self.start_format(i, true, ctx);
+                    if !fmt && self.save(i, false) {
                         self.notify("Saved");
                     }
                 }
@@ -947,6 +1006,23 @@ impl App {
                 }
             }
             Cmd::NextProblem => self.next_problem(ctx),
+            Cmd::FormatDocument => {
+                if let Some(i) = self.active() {
+                    if !self.settings.lsp || !self.start_format(i, false, ctx) {
+                        let starting = self.docs[i].path.as_ref().map(|p| self.lsp.attached(p) && !self.lsp.can_format(p)).unwrap_or(false);
+                        self.notify(match self.docs[i].path.as_ref().and_then(|p| self.lsp.status(p)) {
+                            Some((name, state)) if starting && state.starts_with("starting") => format!("{name} is still starting"),
+                            Some((name, _)) => format!("{name} can't format this file"),
+                            None => "No language server for this file can format it".to_string(),
+                        });
+                    }
+                }
+            }
+            Cmd::ToggleFormatOnSave => {
+                self.settings.format_on_save = !self.settings.format_on_save;
+                self.notify(if self.settings.format_on_save { "Format on Save on" } else { "Format on Save off" });
+            }
+            Cmd::RenameSymbol => self.start_rename(ctx),
             Cmd::ShowLanguages | Cmd::Shortcuts => self.open_palette(PalMode::Info { shortcuts: cmd == Cmd::Shortcuts }, ""),
             Cmd::Find => {
                 let sel = self.selected_text(ctx);
@@ -1013,6 +1089,10 @@ impl App {
             Cmd::MoveLineDown => self.apply_edit(|t, s| edit_ops::move_lines(t, s, 1), ctx),
             Cmd::DuplicateLine => self.apply_edit(|t, s| Some(edit_ops::duplicate_lines(t, s)), ctx),
             Cmd::DeleteLine => self.apply_edit(|t, s| Some(edit_ops::delete_lines(t, s)), ctx),
+            Cmd::ToggleDevices => {
+                self.settings.show_devices = !self.settings.show_devices;
+            }
+            Cmd::DevicesStop => self.devices.stop_run(),
             Cmd::ToggleClaude => {
                 self.settings.show_claude = !self.settings.show_claude;
                 self.claude.focus_input = self.settings.show_claude;
@@ -1643,6 +1723,10 @@ impl App {
                     }
                     if i.consume_shortcut(s) {
                         fired = Some(*cmd);
+                        // On macOS, Option+letter also types a character (Option+Shift+F is "Ï").
+                        if s.modifiers.alt {
+                            i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+                        }
                         break;
                     }
                 }
@@ -3311,6 +3395,42 @@ impl App {
                 accept_completion(ui.ctx(), d, &cp, k);
             }
         }
+        // The rename box (F2), under the symbol
+        let mut rename_done: Option<Option<String>> = None;
+        if let Some(rb) = self.rename.as_mut().filter(|r| r.view == view && !r.waiting) {
+            let a = galley.pos_from_cursor(CCursor::new(rb.start)).translate(gpos.to_vec2());
+            let fid = view.with("rename-input");
+            egui::Area::new(view.with("rename")).order(egui::Order::Foreground).fixed_pos(egui::pos2(a.left() - 8.0, a.bottom() + 3.0)).show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(8.0).corner_radius(10.0).show(ui, |ui| {
+                    ui.set_width(320.0);
+                    ui.label(RichText::new("Rename symbol").small().weak());
+                    let te = ui.add(TextEdit::singleline(&mut rb.name).font(font.clone()).desired_width(f32::INFINITY).id(fid));
+                    ui.label(RichText::new("Enter to rename, Esc to cancel").small().weak());
+                    if rb.focus {
+                        rb.focus = false;
+                        te.request_focus();
+                        let mut st = egui::text_edit::TextEditState::load(ui.ctx(), fid).unwrap_or_default();
+                        st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(rb.name.chars().count()))));
+                        st.store(ui.ctx(), fid);
+                    } else if te.lost_focus() {
+                        let enter = ui.input(|inp| inp.key_pressed(Key::Enter));
+                        rename_done = Some(enter.then(|| rb.name.trim().to_string()));
+                    } else if !te.has_focus() {
+                        rename_done = Some(None);
+                    }
+                });
+            });
+        }
+        if let Some(done) = rename_done {
+            let rb = self.rename.take().unwrap();
+            if let (Some(name), Some(p)) = (done, &path) {
+                if !name.is_empty() && name != rb.original && !self.lsp.rename(p, &d.text, text_hash(&d.text), rb.at, &name) {
+                    self.toast = Some(("The language server stopped; rename didn't run".into(), 0.0));
+                }
+            }
+            ui.memory_mut(|m| m.request_focus(view));
+        }
+
         // Cmd/Ctrl+click: go to definition
         if te.response.clicked() && ui.input(|inp| inp.modifiers.command) && self.lsp.attached(path.as_deref().unwrap_or(Path::new(""))) {
             self.pending_cmds.push(Cmd::GotoDefinition);
@@ -3361,7 +3481,7 @@ impl App {
         true
     }
 
-    fn on_lsp(&mut self, ev: lsp::Event) {
+    fn on_lsp(&mut self, ev: lsp::Event, ctx: &egui::Context) {
         match ev {
             lsp::Event::Completion { path, at, items, incomplete, enc } => {
                 if let Some(cp) = self.completion.as_mut().filter(|c| c.path == path && c.req_at == at) {
@@ -3392,8 +3512,184 @@ impl App {
                     self.hover.text = Some(text);
                 }
             }
+            lsp::Event::Format { path, hash, edits, enc, error } => {
+                let Some(pf) = self.formatting.take_if(|f| f.path == path && f.hash == hash) else { return };
+                let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&path)) else { return };
+                // Edits only fit the text they were computed for.
+                let current = text_hash(&self.docs[i].text) == hash;
+                let changed = if current && error.is_none() { self.apply_lsp_edits(i, &edits, enc, ctx) } else { false };
+                if pf.then_save {
+                    if self.save(i, false) {
+                        self.notify(match &error {
+                            Some(e) => format!("Saved without formatting: {e}"),
+                            None => "Saved".to_string(),
+                        });
+                    }
+                } else {
+                    self.notify(match (&error, changed) {
+                        (Some(e), _) => format!("Format failed: {e}"),
+                        (None, true) => "Formatted".to_string(),
+                        (None, false) => "Already formatted".to_string(),
+                    });
+                }
+            }
+            lsp::Event::PrepareRename { path, at, range, placeholder, enc, error } => {
+                let Some(rb) = self.rename.as_mut().filter(|r| r.path == path && r.at == at && r.waiting) else { return };
+                if let Some(e) = error {
+                    self.rename = None;
+                    self.notify(e);
+                    return;
+                }
+                if let (Some(r), Some(d)) = (range, self.docs.iter().find(|d| d.path.as_ref() == Some(&path))) {
+                    let li = lsp::LineIndex::new(&d.text);
+                    let (s, e) = (li.to_char(&d.text, r.0, enc), li.to_char(&d.text, r.1, enc));
+                    rb.start = s;
+                    rb.original = d.text.chars().skip(s).take(e.saturating_sub(s)).collect();
+                }
+                if let Some(p) = placeholder {
+                    rb.original = p;
+                }
+                if rb.original.is_empty() {
+                    self.rename = None;
+                    self.notify("Put the cursor on a symbol to rename it");
+                    return;
+                }
+                rb.name = rb.original.clone();
+                rb.waiting = false;
+                rb.focus = true;
+            }
+            lsp::Event::Rename { name, changes, enc } => self.apply_rename(&name, changes, enc, ctx),
             lsp::Event::Message(m) => self.notify(m),
         }
+    }
+
+    /// Ask the file's language server to format document `i`. With `then_save` the file is
+    /// saved when the edits arrive (or after [`FORMAT_TIMEOUT`]). False if no server can.
+    fn start_format(&mut self, i: usize, then_save: bool, ctx: &egui::Context) -> bool {
+        let d = &self.docs[i];
+        let Some(path) = d.path.clone() else { return false };
+        let hash = text_hash(&d.text);
+        if !self.lsp.format(&path, &d.text, hash, self.settings.tab_size, self.settings.insert_spaces) {
+            return false;
+        }
+        self.formatting = Some(PendingFormat { path, hash, since: ctx.input(|inp| inp.time), then_save });
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(FORMAT_TIMEOUT));
+        true
+    }
+
+    /// Save the file anyway when the formatter doesn't answer in time.
+    fn check_format_timeout(&mut self, ctx: &egui::Context) {
+        let Some(pf) = &self.formatting else { return };
+        let now = ctx.input(|inp| inp.time);
+        if now - pf.since < FORMAT_TIMEOUT {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(FORMAT_TIMEOUT - (now - pf.since) + 0.05));
+            return;
+        }
+        let pf = self.formatting.take().unwrap();
+        if !pf.then_save {
+            self.notify("The formatter took too long");
+            return;
+        }
+        if let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&pf.path)) {
+            if self.save(i, false) {
+                self.notify("Saved (the formatter took too long)");
+            }
+        }
+    }
+
+    /// Apply a language server's edits to document `i`, keeping the cursor of the focused
+    /// pane where it was. Returns whether the text changed.
+    fn apply_lsp_edits(&mut self, i: usize, edits: &[lsp::TextEdit], enc: lsp::Enc, ctx: &egui::Context) -> bool {
+        let focused_here = self.active() == Some(i);
+        let view = self.view_id(self.layout.focused, i);
+        let d = &mut self.docs[i];
+        let (new, spans) = lsp::apply_text_edits(&d.text, edits, enc);
+        if new == d.text {
+            return false;
+        }
+        if focused_here {
+            let (a, b) = TextEditStateExt::selection(ctx, view);
+            let (old_li, new_li) = (lsp::LineIndex::new(&d.text), lsp::LineIndex::new(&new));
+            // A cursor inside a rewritten span keeps its line and column.
+            let map = |ci: usize| {
+                lsp::map_through(&spans, ci).unwrap_or_else(|| new_li.to_char(&new, old_li.to_pos(&d.text, ci, lsp::Enc::Utf32), lsp::Enc::Utf32))
+            };
+            let (a, b) = (map(a), map(b));
+            d.jump = Some((a, b));
+        }
+        d.text = new;
+        d.last_edit = ctx.input(|inp| inp.time);
+        self.completion = None;
+        true
+    }
+
+    /// F2: open the rename box for the symbol under the cursor.
+    fn start_rename(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.active() else { return };
+        let view = self.view_id(self.layout.focused, i);
+        let d = &self.docs[i];
+        let Some(path) = d.path.clone() else { return };
+        if !self.settings.lsp || !self.lsp.can_rename(&path) {
+            self.notify(match self.lsp.status(&path) {
+                Some((name, state)) if state.starts_with("starting") => format!("{name} is still starting"),
+                Some((name, _)) => format!("{name} can't rename symbols"),
+                None => "No language server for this file can rename symbols".to_string(),
+            });
+            return;
+        }
+        let at = TextEditStateExt::selection(ctx, view).1;
+        // The word around the cursor, until the server says otherwise.
+        let chars: Vec<char> = d.text.chars().collect();
+        let start = word_start(&d.text, at.min(chars.len()));
+        let end = (at..chars.len()).find(|&k| !is_ident(chars[k])).unwrap_or(chars.len());
+        let word: String = chars[start..end.max(start)].iter().collect();
+        let hash = text_hash(&d.text);
+        let waiting = self.lsp.prepare_rename(&path, &d.text, hash, at);
+        if !waiting && word.is_empty() {
+            self.notify("Put the cursor on a symbol to rename it");
+            return;
+        }
+        self.completion = None;
+        self.rename = Some(RenameBox { view, path, at, start, original: word.clone(), name: word, waiting, focus: !waiting });
+    }
+
+    /// Apply a rename's edits. Files that aren't open are opened (unsaved, like VS Code),
+    /// so the change can be reviewed and undone before saving.
+    fn apply_rename(&mut self, name: &str, changes: Vec<(PathBuf, Vec<lsp::TextEdit>)>, enc: lsp::Enc, ctx: &egui::Context) {
+        if changes.is_empty() {
+            self.notify("Nothing to rename");
+            return;
+        }
+        let focused = self.layout.focused;
+        let active = self.active();
+        let selected = self.selected.clone();
+        let mut files = 0;
+        let mut edits = 0;
+        for (path, list) in changes {
+            let i = match self.docs.iter().position(|d| d.path.as_ref() == Some(&path)) {
+                Some(i) => i,
+                None => match self.open_file(&path) {
+                    Some(i) => i,
+                    None => continue,
+                },
+            };
+            // Opening a file shows it; go back to the file the rename started in.
+            self.layout.focused = focused;
+            self.set_active(active);
+            self.selected = selected.clone();
+            if self.apply_lsp_edits(i, &list, enc, ctx) {
+                files += 1;
+                edits += list.len();
+            }
+        }
+        let others = self.docs.iter().enumerate().filter(|(k, d)| Some(*k) != active && d.dirty()).count();
+        self.notify(if files <= 1 {
+            format!("Renamed to {name} ({edits} {})", if edits == 1 { "place" } else { "places" })
+        } else if others > 0 {
+            format!("Renamed to {name} in {files} files. The other files aren't saved yet")
+        } else {
+            format!("Renamed to {name} in {files} files")
+        });
     }
 
     fn next_problem(&mut self, ctx: &egui::Context) {
@@ -4195,13 +4491,18 @@ impl eframe::App for App {
         self.handle_shortcuts(&ctx);
         self.poll_git(&ctx);
         for ev in self.lsp.poll() {
-            self.on_lsp(ev);
+            self.on_lsp(ev, &ctx);
         }
+        self.check_format_timeout(&ctx);
 
         // Claude Code: follow the open folder, apply what the background process reported.
         self.claude.set_folder(self.ws.as_ref().map(|w| w.root.clone()));
         let claude_actions = self.claude.poll();
         self.claude_actions(claude_actions);
+        self.devices.open = self.settings.show_devices;
+        let root = self.ws.as_ref().map(|w| w.root.clone());
+        let dev_actions = self.devices.poll(&ctx, root.as_deref());
+        self.device_actions(dev_actions);
 
         let title = match self.active() {
             Some(i) => format!("{}{} — {} — Polyglot", if self.docs[i].dirty() { "● " } else { "" }, self.docs[i].title, self.ws.as_ref().map(|w| w.name()).unwrap_or_default()),
@@ -4283,6 +4584,7 @@ impl eframe::App for App {
                         ui.separator();
                         item(ui, "Terminal", Cmd::ToggleTerminal);
                         item(ui, "New Terminal", Cmd::NewTerminal);
+                        item(ui, "Simulators", Cmd::ToggleDevices);
                         item(ui, "Git: Commit", Cmd::GitCommit);
                         item(ui, "Git: Pull", Cmd::GitPull);
                         item(ui, "Git: Push", Cmd::GitPush);
@@ -4304,6 +4606,14 @@ impl eframe::App for App {
                     let busy = self.forge.busy();
                     if icons::button(ui, Icon::Sparkle, 30.0, self.forge.open || busy, if busy { "Building a feature…" } else { "Build a feature" }).clicked() {
                         self.pending_cmds.push(Cmd::BuildFeature);
+                    }
+                    let kb = ui.ctx().format_shortcut(&KeyboardShortcut::new(CMD_SHIFT, Key::D));
+                    let r = icons::button(ui, Icon::Phone, 30.0, self.settings.show_devices, &format!("iOS / Android simulators ({kb})"));
+                    if self.devices.busy() && !self.settings.show_devices {
+                        ui.painter().circle_filled(r.rect.right_top() + Vec2::new(-7.0, 7.0), 3.5, accent);
+                    }
+                    if r.clicked() {
+                        self.pending_cmds.push(Cmd::ToggleDevices);
                     }
                     let r = icons::button(ui, Icon::Claude, 30.0, self.settings.show_claude, "Claude Code");
                     if self.claude.busy() && !self.settings.show_claude {
@@ -4390,6 +4700,20 @@ impl eframe::App for App {
                 });
             self.claude_actions(actions);
         }
+        // ---- iOS / Android simulators: a floating card on the right
+        if self.settings.show_devices {
+            let mut actions = vec![];
+            egui::Panel::right("devices").default_size(380.0).size_range(300.0..=900.0).resizable(true).show_separator_line(false)
+                .frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 4, right: 10, top: 4, bottom: 10 }))
+                .show(ui, |ui| {
+                    egui::Frame::new().fill(card).corner_radius(14.0).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        ui.set_max_width(ui.available_width());
+                        actions = self.devices.ui(ui, accent);
+                    });
+                });
+            self.device_actions(actions);
+        }
         // ---- Terminal: a floating card under the editor
         if self.term.open {
             let max_h = (ctx.content_rect().height() * 0.75).max(140.0);
@@ -4466,7 +4790,12 @@ impl eframe::App for App {
                 let msg = msg.clone();
                 let screen = ctx.content_rect();
                 egui::Area::new(Id::new("toast")).order(egui::Order::Foreground).anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -36.0)).show(&ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(msg));
+                    // An anchored area starts out narrow: give longer messages room before wrapping.
+                    let w = ui.painter().layout_no_wrap(msg.clone(), egui::TextStyle::Body.resolve(ui.style()), Color32::WHITE).size().x;
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width(w.min(460.0));
+                        ui.label(msg)
+                    });
                 });
                 let _ = screen;
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
