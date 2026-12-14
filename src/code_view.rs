@@ -646,6 +646,10 @@ pub struct View<'a> {
     pub syntax: &'a str,
     pub theme: &'a str,
     pub fg: Color32,
+    /// False while something else owns the pointer (a column selection being dragged).
+    pub interactive: bool,
+    /// Keep Escape (instead of letting it end the focus): for extra cursors and Vim.
+    pub keep_escape: bool,
 }
 
 /// A row on screen and its layout.
@@ -713,6 +717,25 @@ impl Output {
     /// Top of the text (row 0) on screen.
     pub fn origin(&self) -> Pos2 {
         self.origin
+    }
+
+    /// The char nearest to `pos` (clamped to the text). Exact on rows on screen,
+    /// estimated from the column elsewhere.
+    pub fn pick(&self, lines: &Lines, text: &str, rows: &RowMap, pos: Pos2) -> usize {
+        let row = (((pos.y - self.origin.y) / self.row_h).floor().max(0.0) as usize).min(rows.total() - 1);
+        if let Some(v) = self.visible.iter().find(|v| v.row == row) {
+            let cc = v.galley.cursor_from_pos(Vec2::new(pos.x - self.origin.x - v.x0, self.row_h * 0.5));
+            return lines.line_start(v.line) + v.start + cc.index.0.min(v.end - v.start);
+        }
+        let (line, sub) = rows.line_at_row(row);
+        let line = line.min(lines.count() - 1);
+        let n = lines.line_chars(line);
+        let mut a = 0;
+        if let Some(cols) = rows.cols() {
+            a = wrap_breaks(lines.line(text, line), cols).get(sub.wrapping_sub(1)).copied().unwrap_or(0);
+        }
+        let col = a + ((pos.x - self.origin.x) / self.char_w).round().max(0.0) as usize;
+        lines.line_start(line) + col.min(n)
     }
 }
 
@@ -948,7 +971,7 @@ impl View<'_> {
         }
 
         // ---- Mouse
-        if let Some(pos) = response.interact_pointer_pos() {
+        if let Some(pos) = response.interact_pointer_pos().filter(|_| self.interactive) {
             let c = self.char_at_pos(ui, buf.text, buf.lines, origin, pos, char_w);
             let shift = ui.input(|i| i.modifiers.shift);
             if response.triple_clicked() {
@@ -968,14 +991,14 @@ impl View<'_> {
                 moved = true;
             }
         }
-        if response.clicked() {
+        if response.clicked() && self.interactive {
             ui.memory_mut(|m| m.request_focus(id));
         }
 
         // ---- Keyboard
         let focused = ui.memory(|m| m.has_focus(id));
-        if focused {
-            let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
+        if focused && self.interactive {
+            let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: self.keep_escape };
             ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
             let mac = ctx.os() == egui::os::OperatingSystem::Mac;
             let events = ui.input(|i| i.filtered_events(&filter));

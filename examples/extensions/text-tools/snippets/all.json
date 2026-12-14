@@ -1,0 +1,5 @@
+{
+  // Available in every file.
+  "TODO": { "prefix": "todo", "body": "TODO(${1:me}): $0", "description": "TODO note" },
+  "Lorem": { "prefix": "lorem", "body": "Lorem ipsum dolor sit amet, consectetur adipiscing elit.", "description": "placeholder text" }
+}

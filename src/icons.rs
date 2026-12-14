@@ -24,6 +24,22 @@ pub enum Icon {
     Claude,
     SplitRight,
     SplitDown,
+    Bug,
+    Play,
+    Pause,
+    StepOver,
+    StepInto,
+    StepOut,
+    Stop,
+    Phone,
+    Back,
+    Home,
+    Recents,
+    Moon,
+    Camera,
+    Blocks,
+    /// Live Server: a dot with radio waves on both sides.
+    Broadcast,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
@@ -125,6 +141,27 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
                 p.line_segment([at(3.5, 12.0), at(20.5, 12.0)], s);
             }
         }
+        Icon::Blocks => {
+            // Extensions: three blocks and a fourth lifted off the corner.
+            for (x, y) in [(3.5, 11.5), (3.5, 3.5), (11.5, 11.5)] {
+                p.rect_stroke(Rect::from_min_size(at(x, y), vec2(8.0 * u, 8.0 * u)), 1.5 * u, s, egui::StrokeKind::Middle);
+            }
+            p.rect_stroke(Rect::from_min_size(at(13.5, 1.5), vec2(8.0 * u, 8.0 * u)), 1.5 * u, s, egui::StrokeKind::Middle);
+        }
+        Icon::Broadcast => {
+            p.circle_filled(c, 2.0 * u, color);
+            for (rad, sweep) in [(5.5_f32, 0.75_f32), (9.5, 0.7)] {
+                for side in [0.0_f32, std::f32::consts::PI] {
+                    let pts: Vec<Pos2> = (0..=10)
+                        .map(|k| {
+                            let a = side - sweep + 2.0 * sweep * k as f32 / 10.0;
+                            c + vec2(a.cos(), a.sin()) * rad * u
+                        })
+                        .collect();
+                    p.add(poly(&pts));
+                }
+            }
+        }
         Icon::Terminal => {
             p.rect_stroke(Rect::from_min_max(at(2.5, 4.0), at(21.5, 20.0)), 3.0 * u, s, egui::StrokeKind::Middle);
             p.add(poly(&[at(7.0, 9.0), at(10.5, 12.0), at(7.0, 15.0)]));
@@ -137,6 +174,70 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
         Icon::Close => {
             p.line_segment([at(6.0, 6.0), at(18.0, 18.0)], s);
             p.line_segment([at(18.0, 6.0), at(6.0, 18.0)], s);
+        }
+        Icon::Bug => {
+            // A beetle: round body, head, six legs.
+            p.add(Shape::ellipse_stroke(at(12.0, 14.0), vec2(5.0 * u, 6.5 * u), s));
+            p.circle_stroke(at(12.0, 5.8), 2.3 * u, s);
+            p.line_segment([at(12.0, 9.0), at(12.0, 20.0)], s);
+            for (y, dy) in [(11.0, -2.0), (14.5, 0.0), (18.0, 2.0)] {
+                p.line_segment([at(7.0, y), at(3.5, y + dy)], s);
+                p.line_segment([at(17.0, y), at(20.5, y + dy)], s);
+            }
+        }
+        Icon::Play => {
+            p.add(Shape::convex_polygon(vec![at(7.0, 4.5), at(19.5, 12.0), at(7.0, 19.5)], color, Stroke::NONE));
+        }
+        Icon::Pause => {
+            p.rect_filled(Rect::from_min_max(at(6.5, 5.0), at(10.0, 19.0)), 1.0 * u, color);
+            p.rect_filled(Rect::from_min_max(at(14.0, 5.0), at(17.5, 19.0)), 1.0 * u, color);
+        }
+        Icon::Stop => {
+            p.rect_filled(Rect::from_min_max(at(5.5, 5.5), at(18.5, 18.5)), 2.0 * u, color);
+        }
+        Icon::StepOver => {
+            // An arc jumping over a dot.
+            let pts: Vec<Pos2> = (0..=16).map(|i| {
+                let a = std::f32::consts::PI * (1.0 + i as f32 / 16.0);
+                at(12.0, 12.0) + vec2(a.cos(), a.sin()) * 7.0 * u
+            }).collect();
+            let end = *pts.last().unwrap();
+            p.add(Shape::line(pts, s));
+            p.add(poly(&[end + vec2(-3.5 * u, -0.5 * u), end, end + vec2(0.5 * u, -3.5 * u)]));
+            p.circle_filled(at(12.0, 18.5), 2.0 * u, color);
+        }
+        Icon::StepInto | Icon::StepOut => {
+            let (from, to) = if matches!(icon, Icon::StepInto) { (3.5, 13.0) } else { (13.0, 3.5) };
+            p.line_segment([at(12.0, from), at(12.0, to)], s);
+            let k = if to > from { -1.0 } else { 1.0 };
+            p.add(poly(&[at(8.0, to + 4.0 * k), at(12.0, to), at(16.0, to + 4.0 * k)]));
+            p.circle_filled(at(12.0, 18.5), 2.0 * u, color);
+        }
+        Icon::Phone => {
+            p.rect_stroke(Rect::from_min_max(at(6.5, 2.5), at(17.5, 21.5)), 2.5 * u, s, egui::StrokeKind::Middle);
+            p.line_segment([at(10.5, 18.5), at(13.5, 18.5)], s);
+        }
+        Icon::Back => {
+            p.add(Shape::convex_polygon(vec![at(7.0, 12.0), at(17.0, 6.0), at(17.0, 18.0)], Color32::TRANSPARENT, s));
+        }
+        Icon::Home => {
+            p.circle_stroke(c, 6.5 * u, s);
+        }
+        Icon::Recents => {
+            p.rect_stroke(Rect::from_min_max(at(6.0, 6.0), at(18.0, 18.0)), 1.5 * u, s, egui::StrokeKind::Middle);
+        }
+        Icon::Moon => {
+            // Light / dark: a circle with its left half filled.
+            p.circle_stroke(c, 7.5 * u, s);
+            let half: Vec<Pos2> = (0..=24).map(|i| {
+                let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 24.0;
+                c + vec2(a.cos(), a.sin()) * 7.5 * u
+            }).collect();
+            p.add(Shape::convex_polygon(half, color, Stroke::NONE));
+        }
+        Icon::Camera => {
+            p.add(poly(&[at(3.0, 8.0), at(8.0, 8.0), at(9.5, 5.5), at(14.5, 5.5), at(16.0, 8.0), at(21.0, 8.0), at(21.0, 19.0), at(3.0, 19.0), at(3.0, 8.0)]));
+            p.circle_stroke(at(12.0, 13.0), 3.5 * u, s);
         }
         Icon::Clear => {
             // A broom-ish eraser: slanted block with a base line.

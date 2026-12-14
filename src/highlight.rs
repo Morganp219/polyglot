@@ -21,7 +21,11 @@ pub const MAX_HIGHLIGHT_BYTES: usize = 4 * 1024 * 1024;
 pub struct Highlighting {
     pub syntaxes: std::sync::Arc<SyntaxSet>,
     themes: LazyThemeSet,
+    /// Color themes from extensions, by name.
+    extra_themes: std::collections::HashMap<String, Theme>,
     pub theme_names: Vec<String>,
+    /// Problems loading extension grammars and themes, for the Extensions panel.
+    pub problems: Vec<String>,
 }
 
 /// One colored run inside a line. Kept tiny because there is one per token.
@@ -267,15 +271,34 @@ pub fn to_color(c: syntect::highlighting::Color) -> Color32 {
 }
 
 impl Highlighting {
+    #[allow(dead_code)] // tests and tools; the app passes its extensions
     pub fn new() -> Self {
+        Self::with_extensions(&[], &[])
+    }
+
+    /// Built-in grammars and themes plus the ones extensions bring (files, already resolved).
+    pub fn with_extensions(grammar_files: &[std::path::PathBuf], theme_files: &[std::path::PathBuf]) -> Self {
         let mut syntaxes = bundled_syntaxes();
+        let mut problems = vec![];
         // Extra grammars: drop any .sublime-syntax file into the user syntax folder.
-        if let Some(dir) = user_syntax_dir().filter(|d| d.is_dir()) {
+        let user_dir = user_syntax_dir().filter(|d| d.is_dir());
+        if user_dir.is_some() || !grammar_files.is_empty() {
             let mut b = syntaxes.clone().into_builder();
-            match b.add_from_folder(&dir, true) {
-                Ok(()) => syntaxes = b.build(),
-                Err(e) => eprintln!("Could not load grammars from {}: {e}", dir.display()),
+            if let Some(dir) = &user_dir {
+                if let Err(e) = b.add_from_folder(dir, true) {
+                    eprintln!("Could not load grammars from {}: {e}", dir.display());
+                }
             }
+            for f in grammar_files {
+                let loaded = std::fs::read_to_string(f)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| syntect::parsing::SyntaxDefinition::load_from_str(&s, true, f.file_stem().and_then(|n| n.to_str())).map_err(|e| e.to_string()));
+                match loaded {
+                    Ok(def) => b.add(def),
+                    Err(e) => problems.push(format!("{}: {e}", f.display())),
+                }
+            }
+            syntaxes = b.build();
         }
         let themes = LazyThemeSet::from(two_face::theme::extra());
         let mut theme_names: Vec<String> = themes
@@ -283,13 +306,28 @@ impl Highlighting {
             .filter(|n| !n.starts_with("ansi") && !n.starts_with("base16") || n.contains('.'))
             .map(String::from)
             .collect();
+        let mut extra_themes = std::collections::HashMap::new();
+        for f in theme_files {
+            match syntect::highlighting::ThemeSet::get_theme(f) {
+                Ok(t) => {
+                    let name = t.name.clone().filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| f.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                    if !theme_names.contains(&name) {
+                        theme_names.push(name.clone());
+                    }
+                    extra_themes.insert(name, t);
+                }
+                Err(e) => problems.push(format!("{}: {e}", f.display())),
+            }
+        }
         theme_names.sort_by_key(|n| n.to_lowercase());
-        Self { syntaxes: std::sync::Arc::new(syntaxes), themes, theme_names }
+        Self { syntaxes: std::sync::Arc::new(syntaxes), themes, extra_themes, theme_names, problems }
     }
 
     pub fn theme(&self, name: &str) -> &Theme {
-        self.themes
+        self.extra_themes
             .get(name)
+            .or_else(|| self.themes.get(name))
             .or_else(|| self.themes.get("Catppuccin Mocha"))
             .expect("bundled theme")
     }
@@ -306,6 +344,12 @@ impl Highlighting {
     pub fn detect(&self, path: Option<&Path>, text: &str) -> String {
         let ss = &self.syntaxes;
         if let Some(p) = path {
+            // Extensions decide first for the files they claim.
+            if let Some((_, grammar)) = crate::extensions::language_for(p) {
+                if let Some(s) = ss.find_syntax_by_name(&grammar) {
+                    return s.name.clone();
+                }
+            }
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let lower = name.to_lowercase();
             // Whole-name matches first (Dockerfile, Makefile, CMakeLists.txt, .bashrc …)
