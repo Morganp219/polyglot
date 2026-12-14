@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+use crate::remote;
 use std::sync::Arc;
 
 pub const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".hg", ".svn", "__pycache__", ".venv", ".idea", "dist", ".next"];
@@ -22,13 +24,24 @@ pub struct Workspace {
     listings: HashMap<PathBuf, Vec<Entry>>,
     pub files: Vec<PathBuf>,
     files_rx: Option<Receiver<Vec<PathBuf>>>,
+    /// Remote folders (`ssh://…`) list in the background; these are the listings on their way.
+    pending: HashSet<PathBuf>,
+    listing_tx: Sender<(PathBuf, Result<Vec<Entry>, String>)>,
+    listing_rx: Receiver<(PathBuf, Result<Vec<Entry>, String>)>,
+    /// The last error from a remote listing or index, shown in the explorer.
+    pub error: Option<String>,
 }
 
 impl Workspace {
     pub fn open(root: PathBuf) -> Self {
-        let mut ws = Self { root, expanded: HashSet::new(), listings: HashMap::new(), files: vec![], files_rx: None };
+        let (listing_tx, listing_rx) = channel();
+        let mut ws = Self { root, expanded: HashSet::new(), listings: HashMap::new(), files: vec![], files_rx: None, pending: HashSet::new(), listing_tx, listing_rx, error: None };
         ws.reindex();
         ws
+    }
+
+    pub fn is_remote(&self) -> bool {
+        remote::is_remote(&self.root)
     }
 
     pub fn name(&self) -> String {
@@ -43,6 +56,25 @@ impl Workspace {
     pub fn children(&mut self, dir: &Path) -> Vec<Entry> {
         if let Some(v) = self.listings.get(dir) {
             return v.clone();
+        }
+        if remote::is_remote(dir) {
+            // Ask the server on a thread; the tree fills in when `poll` picks the answer up.
+            if self.pending.insert(dir.to_path_buf()) {
+                let (tx, dir) = (self.listing_tx.clone(), dir.to_path_buf());
+                std::thread::spawn(move || {
+                    let r = remote::list_dir(&dir).map(|v| {
+                        let mut v: Vec<Entry> = v
+                            .into_iter()
+                            .filter(|(name, is_dir)| !(*is_dir && name == ".git"))
+                            .map(|(name, is_dir)| Entry { path: dir.join(&name), name, is_dir })
+                            .collect();
+                        v.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_cmp(&a.name, &b.name)));
+                        v
+                    });
+                    let _ = tx.send((dir, r));
+                });
+            }
+            return vec![];
         }
         let mut v: Vec<Entry> = std::fs::read_dir(dir)
             .map(|rd| {
@@ -64,12 +96,28 @@ impl Workspace {
     /// Forget cached listings (after a file operation or on demand) and rebuild the file index.
     pub fn refresh(&mut self) {
         self.listings.clear();
+        self.pending.clear();
+        self.error = None;
         self.reindex();
     }
 
     fn reindex(&mut self) {
         let (tx, rx) = channel();
         let root = self.root.clone();
+        if remote::is_remote(&root) {
+            let tx2 = self.listing_tx.clone();
+            std::thread::spawn(move || match remote::list_files(&root, SKIP_DIRS, 200_000) {
+                Ok(files) => {
+                    let _ = tx.send(files);
+                }
+                Err(e) => {
+                    let _ = tx2.send((root, Err(format!("Couldn't index files: {e}"))));
+                    let _ = tx.send(vec![]);
+                }
+            });
+            self.files_rx = Some(rx);
+            return;
+        }
         std::thread::spawn(move || {
             let files: Vec<PathBuf> = ignore::WalkBuilder::new(&root)
                 .hidden(false)
@@ -87,6 +135,27 @@ impl Workspace {
 
     /// Call every frame; returns true when the file index finished loading.
     pub fn poll(&mut self) -> bool {
+        let mut got = false;
+        while let Ok((dir, r)) = self.listing_rx.try_recv() {
+            got = true;
+            match r {
+                Ok(v) => {
+                    // A refresh while this was in flight dropped it from `pending`; still fine to use.
+                    self.pending.remove(&dir);
+                    self.listings.insert(dir, v);
+                }
+                Err(e) => {
+                    // Cache an empty listing so a broken folder isn't asked for every frame.
+                    if self.pending.remove(&dir) {
+                        self.listings.insert(dir, vec![]);
+                    }
+                    self.error = Some(e);
+                }
+            }
+        }
+        if got {
+            return true;
+        }
         if let Some(rx) = &self.files_rx {
             if let Ok(mut f) = rx.try_recv() {
                 f.sort();
@@ -97,8 +166,9 @@ impl Workspace {
         }
         false
     }
+    /// True while the file index or a remote folder listing is still loading.
     pub fn indexing(&self) -> bool {
-        self.files_rx.is_some()
+        self.files_rx.is_some() || !self.pending.is_empty()
     }
 }
 
@@ -187,8 +257,29 @@ impl Drop for SearchJob {
     }
 }
 
+/// The matches of `re` in one line (`n` is 1-based), each with a window of the line around it.
+fn line_hits(re: &regex::Regex, n: usize, line: &str) -> Vec<Hit> {
+    re.find_iter(line)
+        .filter(|m| m.start() != m.end())
+        .map(|m| {
+            let start = line[..m.start()].char_indices().rev().nth(40).map(|(i, _)| i).unwrap_or(0);
+            let end = line[m.end()..].char_indices().nth(120).map(|(i, _)| m.end() + i).unwrap_or(line.len());
+            Hit {
+                line: n,
+                col_char: line[..m.start()].chars().count(),
+                text: line[start..end].to_string(),
+                match_start: m.start() - start,
+                match_end: m.end() - start,
+            }
+        })
+        .collect()
+}
+
 pub fn start_search(root: PathBuf, o: &SearchOptions, open_buffers: HashMap<PathBuf, String>) -> Result<SearchJob, String> {
     let re = build_regex(o)?;
+    if remote::is_remote(&root) {
+        return Ok(start_remote_search(root, o, re, open_buffers));
+    }
     let globs: Vec<String> = o.include.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let mut ob = ignore::overrides::OverrideBuilder::new(&root);
     for g in &globs {
@@ -229,23 +320,10 @@ pub fn start_search(root: PathBuf, o: &SearchOptions, open_buffers: HashMap<Path
             };
             let mut hits = Vec::new();
             for (i, line) in text.lines().enumerate() {
-                for m in re.find_iter(line) {
-                    if m.start() == m.end() {
-                        continue;
-                    }
-                    // Keep a window of the line around the match
-                    let start = line[..m.start()].char_indices().rev().nth(40).map(|(i, _)| i).unwrap_or(0);
-                    let end = line[m.end()..].char_indices().nth(120).map(|(i, _)| m.end() + i).unwrap_or(line.len());
-                    hits.push(Hit {
-                        line: i + 1,
-                        col_char: line[..m.start()].chars().count(),
-                        text: line[start..end].to_string(),
-                        match_start: m.start() - start,
-                        match_end: m.end() - start,
-                    });
-                    if hits.len() >= 1000 {
-                        break;
-                    }
+                hits.extend(line_hits(&re, i + 1, line));
+                if hits.len() >= 1000 {
+                    hits.truncate(1000);
+                    break;
                 }
             }
             if !hits.is_empty() {
@@ -258,4 +336,50 @@ pub fn start_search(root: PathBuf, o: &SearchOptions, open_buffers: HashMap<Path
         d2.store(true, Ordering::Relaxed);
     });
     Ok(SearchJob { rx, cancel, done })
+}
+
+/// Find in files on a remote folder: the server's `grep` picks the lines, then the same regex as
+/// local search finds the exact matches (so both give identical results when the syntaxes agree).
+/// Open files with unsaved changes are searched from the editor's copy instead.
+fn start_remote_search(root: PathBuf, o: &SearchOptions, re: regex::Regex, open_buffers: HashMap<PathBuf, String>) -> SearchJob {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let (c2, d2) = (cancel.clone(), done.clone());
+    let pattern = o.query.clone();
+    let (fixed, icase, word) = (!o.regex, !o.case_sensitive, o.whole_word);
+    let include: Vec<String> = o.include.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    std::thread::spawn(move || {
+        let lines = remote::grep(&root, &pattern, fixed, icase, word, &include, SKIP_DIRS);
+        if c2.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut by_file: Vec<(PathBuf, Vec<(usize, String)>)> = vec![];
+        for (path, n, text) in lines.unwrap_or_default() {
+            if open_buffers.contains_key(&path) {
+                continue;
+            }
+            match by_file.last_mut() {
+                Some((p, v)) if *p == path => v.push((n, text)),
+                _ => by_file.push((path, vec![(n, text)])),
+            }
+        }
+        // Open buffers may differ from what's saved on the server.
+        for (path, text) in &open_buffers {
+            if path.starts_with(&root) {
+                by_file.push((path.clone(), text.lines().enumerate().map(|(i, l)| (i + 1, l.to_string())).collect()));
+            }
+        }
+        for (path, lines) in by_file {
+            if c2.load(Ordering::Relaxed) {
+                break;
+            }
+            let hits: Vec<Hit> = lines.iter().flat_map(|(n, line)| line_hits(&re, *n, line)).take(1000).collect();
+            if !hits.is_empty() && tx.send(FileHits { path, hits }).is_err() {
+                break;
+            }
+        }
+        d2.store(true, Ordering::Relaxed);
+    });
+    SearchJob { rx, cancel, done }
 }

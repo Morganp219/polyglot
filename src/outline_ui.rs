@@ -133,6 +133,7 @@ impl App {
         }
         let symbols = &d.outline.symbols;
         let chain = outline::chain_at(symbols, cursor_line);
+        let ws_files = self.ws.as_ref().map(|w| w.files.as_slice());
         let row = ui.horizontal(|ui| {
             ui.set_height(20.0);
             ui.spacing_mut().item_spacing.x = 5.0;
@@ -151,9 +152,7 @@ impl App {
                     egui::Popup::menu(&r).id(Id::new(("crumb-dir", gid, n))).show(|ui| {
                         ui.set_max_height(360.0);
                         ScrollArea::vertical().show(ui, |ui| {
-                            let mut entries: Vec<(bool, String, PathBuf)> = std::fs::read_dir(dir)
-                                .map(|rd| rd.flatten().map(|e| (e.path().is_dir(), e.file_name().to_string_lossy().into_owned(), e.path())).collect())
-                                .unwrap_or_default();
+                            let mut entries = folder_entries(ws_files, dir);
                             entries.retain(|e| !e.1.starts_with('.'));
                             entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
                             for (is_dir, name, path) in entries.into_iter().take(300) {
@@ -337,6 +336,34 @@ impl App {
             self.apply_nav(n);
         }
     }
+}
+
+/// A folder's entries as (is_dir, name, path). Uses the workspace's file index (no disk or
+/// SSH round trip per frame); a folder outside the workspace is read from local disk.
+fn folder_entries(ws_files: Option<&[PathBuf]>, dir: &std::path::Path) -> Vec<(bool, String, PathBuf)> {
+    if let Some(files) = ws_files {
+        let mut seen = HashSet::new();
+        let mut out = vec![];
+        for f in files {
+            let Ok(rest) = f.strip_prefix(dir) else { continue };
+            let mut comps = rest.components();
+            let Some(first) = comps.next() else { continue };
+            let name = first.as_os_str().to_string_lossy().into_owned();
+            let is_dir = comps.next().is_some();
+            if seen.insert(name.clone()) {
+                out.push((is_dir, name.clone(), dir.join(&name)));
+            }
+        }
+        if !out.is_empty() || crate::remote::is_remote(dir) {
+            return out;
+        }
+    }
+    if crate::remote::is_remote(dir) {
+        return vec![];
+    }
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| (e.path().is_dir(), e.file_name().to_string_lossy().into_owned(), e.path())).collect())
+        .unwrap_or_default()
 }
 
 /// A dropdown of symbols under a breadcrumb; returns the one clicked.
