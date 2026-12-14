@@ -249,7 +249,11 @@ impl App {
             icons::paint(ui.painter(), r.shrink(6.0), icon, c);
             resp.on_hover_text(tip).clicked() && enabled
         };
-        let kb = |ui: &Ui, cmd: Cmd| COMMANDS.iter().find(|c| c.0 == cmd).and_then(|c| c.2).map(|s| format!(" ({})", ui.ctx().format_shortcut(&s))).unwrap_or_default();
+        let keys: Vec<(Cmd, String)> = [Cmd::DebugStart, Cmd::DebugPause, Cmd::DebugStepOver, Cmd::DebugStepInto, Cmd::DebugStepOut, Cmd::DebugRestart, Cmd::DebugStop]
+            .into_iter()
+            .map(|c| (c, self.shortcut(c).map(|s| format!(" ({})", ui.ctx().format_shortcut(&s))).unwrap_or_default()))
+            .collect();
+        let kb = |_: &Ui, cmd: Cmd| keys.iter().find(|k| k.0 == cmd).map(|k| k.1.clone()).unwrap_or_default();
         let fg = vis.strong_text_color();
         if stopped {
             if button(ui, Icon::Play, true, &format!("Continue{}", kb(ui, Cmd::DebugStart)), Color32::from_rgb(90, 190, 120)) {

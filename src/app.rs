@@ -26,6 +26,7 @@ use crate::lsp::{self, Lsp};
 use crate::debugger::{self, Debugger};
 use crate::remote::{self, fs as rfs};
 use crate::remote_ui;
+use crate::live_server::{self, LiveServer};
 use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspace};
 
 #[path = "forge_ui.rs"]
@@ -34,6 +35,10 @@ mod forge_ui;
 mod debug_ui;
 use debug_ui::DebugUi;
 use forge_ui::ForgeWindow;
+#[path = "settings_ui.rs"]
+mod settings_ui;
+use settings_ui::SettingsScreen;
+use crate::vim::{self, Vim};
 #[path = "outline_ui.rs"]
 mod outline_ui;
 use outline_ui::OutlinePanel;
@@ -66,6 +71,12 @@ pub struct Settings {
     pub breakpoints: Vec<(PathBuf, Vec<debugger::Breakpoint>)>,
     /// Debug configuration picked in the Debug view (a launch.json name, or "Debug current file").
     pub debug_config: Option<String>,
+    /// Vim keys in the editor (normal, insert and visual modes, `:` commands).
+    pub vim_mode: bool,
+    /// Line numbers counted from the cursor line (handy with Vim counts like `5j`).
+    pub relative_line_numbers: bool,
+    /// Shortcut overrides: command id -> shortcut ("Cmd+Shift+P"), "" for none.
+    pub keybindings: std::collections::BTreeMap<String, String>,
     /// Remote folders opened recently, as `ssh://host/path`.
     pub recent_remotes: Vec<String>,
     /// Format the file with its language server when saving (File: Save).
@@ -96,6 +107,9 @@ impl Default for Settings {
             lsp: true,
             breakpoints: vec![],
             debug_config: None,
+            vim_mode: false,
+            relative_line_numbers: false,
+            keybindings: Default::default(),
             recent_remotes: vec![],
             format_on_save: true,
             disabled_extensions: vec![],
@@ -237,10 +251,12 @@ enum Cmd {
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
     DebugStart, DebugStop, DebugRestart, DebugPause, DebugStepOver, DebugStepInto, DebugStepOut,
     ToggleBreakpoint, ShowDebug, ToggleDebugConsole, DebugSelect, DebugAdapters, DebugOpenLaunch, RemoveAllBreakpoints,
+    OpenSettings, OpenKeybindings, ToggleVim, ToggleRelativeNumbers,
     AddNextOccurrence, SelectAllOccurrences, AddCursorAbove, AddCursorBelow, CursorsAtLineEnds, UndoCursor,
     FormatDocument, ToggleFormatOnSave, RenameSymbol,
     ShowExtensions, ReloadExtensions, InstallExtensionFolder, InstallExtensionGit, NewExtension, OpenExtensionsFolder,
     GotoSymbol, ShowOutline, ToggleBreadcrumbs,
+    GoLive, StopLive, OpenLiveRoot,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -271,13 +287,17 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::DebugRestart, "Debug: Restart", sc(CMD_SHIFT, Key::F5)),
     (Cmd::DebugStop, "Debug: Stop", sc(Modifiers::SHIFT, Key::F5)),
     (Cmd::DebugStepOut, "Debug: Step Out", sc(Modifiers::SHIFT, Key::F11)),
-    (Cmd::ShowDebug, "View: Show Run and Debug", sc(CMD_SHIFT, Key::D)),
+    (Cmd::ShowDebug, "View: Show Run and Debug", None),
     (Cmd::ToggleDebugConsole, "View: Toggle Debug Console", sc(CMD_SHIFT, Key::Y)),
     (Cmd::MoveToNextGroup, "View: Move Editor into Next Group", sc(CMD_ALT, Key::ArrowRight)),
     (Cmd::MoveToPrevGroup, "View: Move Editor into Previous Group", sc(CMD_ALT, Key::ArrowLeft)),
     (Cmd::AddCursorAbove, "Selection: Add Cursor Above", sc(CMD_ALT, Key::ArrowUp)),
     (Cmd::AddCursorBelow, "Selection: Add Cursor Below", sc(CMD_ALT, Key::ArrowDown)),
     (Cmd::Palette, "Show All Commands", sc(CMD_SHIFT, Key::P)),
+    (Cmd::OpenSettings, "Preferences: Open Settings", sc(CMD, Key::Comma)),
+    (Cmd::OpenKeybindings, "Preferences: Keyboard Shortcuts", None),
+    (Cmd::ToggleVim, "Preferences: Toggle Vim Mode", None),
+    (Cmd::ToggleRelativeNumbers, "View: Toggle Relative Line Numbers", None),
     (Cmd::GotoSymbol, "Go to Symbol in Editor…", sc(CMD_SHIFT, Key::O)),
     (Cmd::SelectAllOccurrences, "Selection: Select All Occurrences", sc(CMD_SHIFT, Key::L)),
     (Cmd::ClaudeAddSelection, "Claude Code: Add Selection to Prompt", sc(Modifiers { alt: true, ..Modifiers::COMMAND }, Key::K)),
@@ -380,6 +400,9 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::InstallExtensionGit, "Extensions: Install from Git URL…", None),
     (Cmd::NewExtension, "Extensions: Create New Extension…", None),
     (Cmd::OpenExtensionsFolder, "Extensions: Open Extensions Folder", None),
+    (Cmd::GoLive, "Live Server: Open with Live Server", None),
+    (Cmd::OpenLiveRoot, "Live Server: Open Project in Browser", None),
+    (Cmd::StopLive, "Live Server: Stop", None),
 ];
 
 // ------------------------------------------------------------------ overlays
@@ -560,10 +583,21 @@ pub struct App {
     forge: ForgeWindow,
     folding: FoldWorker,
     lsp: Lsp,
+    /// Live Server for the open folder (serves it locally, reloads the browser on save, runs PHP).
+    live: Option<LiveServer>,
     completion: Option<Completion>,
     hover: HoverState,
     debug: Debugger,
     dbg: DebugUi,
+    /// Shortcuts in effect (defaults + the user's overrides), most specific first.
+    keymap: Vec<(Cmd, KeyboardShortcut)>,
+    /// The settings / keyboard shortcuts screen, when open.
+    settings_screen: Option<SettingsScreen>,
+    vim: Vim,
+    /// The editor view Vim last worked in (switching views leaves visual mode).
+    vim_view: Option<Id>,
+    /// Things Vim asked for this frame (save, close, fold, …), run after the editors are drawn.
+    vim_actions: Vec<vim::Action>,
     /// "Connect to SSH Host…" dialog, also shown while a remote folder connects.
     connect: Option<remote_ui::ConnectDialog>,
     /// A format request in flight (Format Document, or format on save).
@@ -731,9 +765,16 @@ impl App {
             connect: None,
             formatting: None,
             rename: None,
+            keymap: vec![],
+            settings_screen: None,
+            vim: Vim::new(),
+            vim_view: None,
+            vim_actions: vec![],
+            live: None,
             debug: Debugger::new(Some(cc.egui_ctx.clone())),
             dbg: DebugUi::default(),
         };
+        app.rebuild_keymap();
         app.debug.breakpoints = app.settings.breakpoints.iter().filter(|(p, l)| p.is_file() && !l.is_empty()).cloned().collect();
         // `polyglot ssh://host/path`: connect in the background, the dialog shows progress.
         if let Some(uri) = start.folder.as_ref().filter(|f| remote::is_remote(f)) {
@@ -772,6 +813,9 @@ impl App {
     fn open_folder(&mut self, dir: PathBuf) {
         let is_remote = remote::is_remote(&dir);
         let dir = if is_remote { dir } else { dir.canonicalize().unwrap_or(dir) };
+        if self.live.as_ref().map(|l| l.root() != dir).unwrap_or(false) {
+            self.live = None;
+        }
         let mut ws = Workspace::open(dir.clone());
         ws.expanded.insert(dir.clone());
         self.ws = Some(ws);
@@ -916,6 +960,9 @@ impl App {
                 self.lsp.saved(&path);
                 self.debug.sync_file(&path);
                 self.devices.saved(&path);
+                if let Some(live) = &self.live {
+                    live.saved(&path);
+                }
                 if need_path {
                     if let Some(ws) = &mut self.ws {
                         ws.refresh();
@@ -1008,6 +1055,48 @@ impl App {
             }
         }
         ctx.memory_mut(|m| m.request_focus(b));
+    }
+
+    /// Start the Live Server for the open folder if needed, then open `file` (when it's a page
+    /// inside the folder) or the folder's index in the browser.
+    fn go_live(&mut self, file: Option<PathBuf>) {
+        let Some(root) = self.ws.as_ref().map(|w| w.root.clone()).or_else(|| file.as_ref().and_then(|f| f.parent().map(Path::to_path_buf))) else {
+            self.notify("Open a folder first to use Live Server");
+            return;
+        };
+        if remote::is_remote(&root) {
+            self.notify("Live Server works on local folders only, not over SSH");
+            return;
+        }
+        if self.live.as_ref().map(|l| l.root() != root.canonicalize().unwrap_or(root.clone())).unwrap_or(false) {
+            self.live = None;
+        }
+        if self.live.is_none() {
+            match LiveServer::start(&root) {
+                Ok(l) => self.live = Some(l),
+                Err(e) => {
+                    self.notify(format!("Live Server couldn't start: {e}"));
+                    return;
+                }
+            }
+        }
+        let live = self.live.as_ref().unwrap();
+        let page = file.filter(|f| {
+            let ext = f.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+            matches!(ext.as_str(), "html" | "htm" | "xhtml" | "php" | "svg")
+        });
+        let is_php = page.as_ref().map(|p| p.extension().map(|e| e.eq_ignore_ascii_case("php")).unwrap_or(false)).unwrap_or(false);
+        let url = live.url_for(page.as_deref());
+        let msg = if is_php && live.php_path().is_none() {
+            "PHP isn't installed, so .php pages can't run. Install it (brew install php) and try again.".to_string()
+        } else {
+            format!("Live Server on {}", live.url_for(None))
+        };
+        if let Err(e) = live_server::open_in_browser(&url) {
+            self.notify(format!("{e}. Open {url} yourself."));
+        } else {
+            self.notify(msg);
+        }
     }
 
     fn notify(&mut self, msg: impl Into<String>) {
@@ -1219,7 +1308,15 @@ impl App {
                     self.open_folder(dir);
                 }
             }
-            Cmd::ShowLanguages | Cmd::Shortcuts => self.open_palette(PalMode::Info { shortcuts: cmd == Cmd::Shortcuts }, ""),
+            Cmd::ShowLanguages => self.open_palette(PalMode::Info { shortcuts: false }, ""),
+            Cmd::OpenSettings => self.open_settings(false),
+            Cmd::OpenKeybindings | Cmd::Shortcuts => self.open_settings(true),
+            Cmd::ToggleVim => {
+                self.settings.vim_mode = !self.settings.vim_mode;
+                self.vim = Vim::new();
+                self.notify(if self.settings.vim_mode { "Vim mode on" } else { "Vim mode off" });
+            }
+            Cmd::ToggleRelativeNumbers => self.settings.relative_line_numbers = !self.settings.relative_line_numbers,
             Cmd::Find => {
                 let sel = self.selected_text(ctx);
                 let fb = self.find.get_or_insert_with(FindBar::default);
@@ -1329,6 +1426,16 @@ impl App {
             Cmd::NewFolder => {
                 if let Some(dir) = self.target_dir() {
                     self.modal = Some(Modal::Input { title: "New folder name".into(), value: String::new(), kind: InputKind::NewFolder(dir), focus: true });
+                }
+            }
+            Cmd::GoLive => {
+                let file = self.active().and_then(|i| self.docs[i].path.clone());
+                self.go_live(file);
+            }
+            Cmd::OpenLiveRoot => self.go_live(None),
+            Cmd::StopLive => {
+                if self.live.take().is_some() {
+                    self.notify("Live Server stopped");
                 }
             }
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -2265,12 +2372,24 @@ impl App {
         // While the terminal has the keyboard, keys belong to the shell: only the palette, the
         // terminal's own shortcuts and (on macOS) Cmd shortcuts still reach the editor.
         let in_term = self.term.open && self.term.focused;
+        // The settings screen takes keys while it's open (and all of them while recording a shortcut).
+        if let Some(sc) = &self.settings_screen {
+            if sc.recording.is_some() {
+                return;
+            }
+        }
+        let settings_open = self.settings_screen.is_some();
+        let fold_rebound = ["Fold", "Unfold"].iter().any(|k| self.settings.keybindings.contains_key(*k));
         let mut fired = None;
         let mut fired_ext = None;
         let (grammar, lang) = self.active_language();
         ctx.input_mut(|i| {
-            for (cmd, _, shortcut) in COMMANDS {
-                if let Some(s) = shortcut {
+            for (cmd, shortcut) in &self.keymap {
+                {
+                    let s = shortcut;
+                    if settings_open && !matches!(cmd, Cmd::OpenSettings | Cmd::OpenKeybindings | Cmd::Quit) {
+                        continue;
+                    }
                     if palette_open && !matches!(cmd, Cmd::Palette | Cmd::QuickOpen) {
                         continue;
                     }
@@ -2302,7 +2421,7 @@ impl App {
             }
             // Tab / Shift+Tab with a multi-line selection indent the block (handled before the TextEdit sees it).
             // With Shift held, [ and ] arrive as { and } on most layouts.
-            if fired.is_none() && FOLD_MODS.shift && !palette_open {
+            if fired.is_none() && FOLD_MODS.shift && !palette_open && !settings_open && !fold_rebound {
                 if i.consume_key(FOLD_MODS, Key::OpenCurlyBracket) {
                     fired = Some(Cmd::Fold);
                 } else if i.consume_key(FOLD_MODS, Key::CloseCurlyBracket) {
@@ -2381,9 +2500,9 @@ impl App {
                 }
             }
             PalMode::Commands => {
-                for (cmd, label, shortcut) in COMMANDS {
+                for (cmd, label, _) in COMMANDS {
                     if let Some((score, m)) = fuzzy(&q, label) {
-                        let hint = shortcut.map(|s| ctx.format_shortcut(&s)).unwrap_or_default();
+                        let hint = self.keymap.iter().find(|k| k.0 == *cmd).map(|k| ctx.format_shortcut(&k.1)).unwrap_or_default();
                         items.push((score, item(label.to_string(), String::new(), hint, m, PalAction::Run(*cmd))));
                     }
                 }
@@ -2492,8 +2611,9 @@ impl App {
             }
             PalMode::Info { shortcuts } => {
                 if *shortcuts {
-                    for (cmd, label, shortcut) in COMMANDS {
-                        if let (Some(s), Some((score, m))) = (shortcut, fuzzy(&q, label)) {
+                    for (cmd, label, _) in COMMANDS {
+                        let shortcut = self.keymap.iter().find(|k| k.0 == *cmd).map(|k| k.1);
+                        if let (Some(s), Some((score, m))) = (&shortcut, fuzzy(&q, label)) {
                             items.push((score, item(label.to_string(), String::new(), ctx.format_shortcut(s), m, PalAction::Run(*cmd))));
                         }
                     }
@@ -2741,6 +2861,7 @@ impl App {
         let mut open = None;
         let mut toggle = None;
         let mut modal = None;
+        let mut live_open: Option<PathBuf> = None;
         ScrollArea::both().auto_shrink(false).id_salt("tree").show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut stack = vec![(root.clone(), 0usize)];
@@ -2827,6 +2948,10 @@ impl App {
                     if ui.button("Copy Path").clicked() {
                         ui.ctx().copy_text(path.display().to_string());
                     }
+                    let page = !is_dir && path.extension().and_then(|e| e.to_str()).map(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "php")).unwrap_or(false);
+                    if page && ui.button("Open with Live Server").clicked() {
+                        live_open = Some(path.clone());
+                    }
                 });
             }
         });
@@ -2837,6 +2962,9 @@ impl App {
         }
         if let Some(m) = modal {
             self.modal = Some(m);
+        }
+        if let Some(p) = live_open {
+            self.go_live(Some(p));
         }
         if let Some(p) = open {
             self.open_file(&p);
@@ -3135,7 +3263,7 @@ impl App {
                         if icons::small(ui, Icon::SplitDown, "Split Down").clicked() {
                             actions.push(GroupAction::Split(gid, Edge::Bottom));
                         }
-                        let kb = COMMANDS.iter().find(|c| c.0 == Cmd::SplitRight).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                        let kb = self.shortcut_text(ui.ctx(), Cmd::SplitRight);
                         if icons::small(ui, Icon::SplitRight, &format!("Split Right ({kb})")).clicked() {
                             actions.push(GroupAction::Split(gid, Edge::Right));
                         }
@@ -3429,6 +3557,86 @@ impl App {
         let row_h = (ui.fonts_mut(|f| f.row_height(&font)) * ppp).round() / ppp;
         let line_count = d.text.split('\n').count();
 
+        // ---- Vim: keys go to the Vim engine before the text widget sees them.
+        let mut vim_moved = false;
+        // Several cursors (Cmd+D, Alt+click) are handled by the multi-cursor keys until Esc removes them.
+        let vim_on = settings.vim_mode && !has_extra_cursors(ui.ctx(), view, &d.text) && is_focused && self.palette.is_none() && self.modal.is_none() && self.settings_screen.is_none() && ui.memory(|m| m.has_focus(view));
+        if vim_on {
+            if self.vim_view != Some(view) {
+                self.vim.reset();
+                self.vim_view = Some(view);
+            }
+            let completing = self.completion.as_ref().is_some_and(|c| c.doc == view && !c.shown.is_empty());
+            let raw_sel = egui::text_edit::TextEditState::load(ui.ctx(), view)
+                .and_then(|s| s.cursor.char_range())
+                .map(|r| (r.secondary.index.0, r.primary.index.0))
+                .unwrap_or((0, 0));
+            let page = ((ui.available_height() / row_h) as usize).max(4);
+            let env = vim::Env { indent: &unit, page };
+            let mut buf: Option<vim::Buf> = None;
+            let mut undo = 0i32;
+            let vim_state = &mut self.vim;
+            let vim_out = &mut self.vim_actions;
+            let text = &d.text;
+            ui.input_mut(|inp| {
+                inp.events.retain(|ev| {
+                    let insert = vim_state.mode == vim::Mode::Insert && vim_state.cmdline.is_none();
+                    let keys: Vec<vim::VKey> = match ev {
+                        egui::Event::Text(t) if !insert => t.chars().map(vim::VKey::Char).collect(),
+                        egui::Event::Key { key, pressed: true, modifiers, .. } => match vim_key(*key, *modifiers, insert, completing) {
+                            Some(k) => vec![k],
+                            None => return true,
+                        },
+                        _ => return true,
+                    };
+                    let b = buf.get_or_insert_with(|| vim::Buf::new(text.clone(), raw_sel));
+                    for k in keys {
+                        for a in vim_state.key(k, b, &env) {
+                            match a {
+                                vim::Action::Undo => undo -= 1,
+                                vim::Action::Redo => undo += 1,
+                                a => vim_out.push(a),
+                            }
+                        }
+                    }
+                    false
+                });
+            });
+            if let Some(b) = buf {
+                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), view).unwrap_or_default();
+                let new_range = CCursorRange::two(CCursor::new(b.sel.0), CCursor::new(b.sel.1));
+                if b.changed && b.text != d.text {
+                    // Separate undo steps for each Vim change, so `u` undoes one `dd` at a time.
+                    let old_range = st.cursor.char_range().unwrap_or_default();
+                    let mut u = st.undoer();
+                    u.add_undo(&(old_range, d.text.clone()));
+                    u.add_undo(&(new_range, b.text.clone()));
+                    st.set_undoer(u);
+                    let old_lines = line_count;
+                    d.text = b.text;
+                    d.last_edit = ui.input(|i| i.time);
+                    let new_lines = d.text.split('\n').count();
+                    if new_lines != old_lines {
+                        d.folds.shift(cursor_line.saturating_sub(1), new_lines);
+                    }
+                }
+                st.cursor.set_char_range(Some(new_range));
+                st.store(ui.ctx(), view);
+                vim_moved = true;
+            }
+            // u / Ctrl+R go through the text widget's own undo history.
+            for _ in 0..undo.unsigned_abs() {
+                let modifiers = if undo < 0 { Modifiers::COMMAND } else { Modifiers::COMMAND | Modifiers::SHIFT };
+                ui.input_mut(|i| i.events.push(egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers }));
+                vim_moved = true;
+            }
+            if !self.vim_actions.is_empty() || vim_moved {
+                ui.ctx().request_repaint();
+            }
+        }
+        let vim_block = settings.vim_mode && self.vim.mode != vim::Mode::Insert;
+        let line_count = d.text.split('\n').count();
+
         // Apply a pending selection (go to line, search result, edit command)
         let mut scroll_to = None;
         // Only the focused pane follows jumps; other views of the same file keep their place.
@@ -3707,7 +3915,8 @@ impl App {
                             None if ln + 1 == cursor_line => accent,
                             None => gutter_fg.gamma_multiply(0.8),
                         };
-                        ui.painter().text(egui::pos2(gutter_rect.right() - 30.0, y), egui::Align2::RIGHT_TOP, (ln + 1).to_string(), font.clone(), color);
+                        let number = if settings.relative_line_numbers && ln + 1 != cursor_line { (ln + 1).abs_diff(cursor_line) } else { ln + 1 };
+                        ui.painter().text(egui::pos2(gutter_rect.right() - 30.0, y), egui::Align2::RIGHT_TOP, number.to_string(), font.clone(), color);
                         // Breakpoint dot: red, hollow when disabled, gray when the debugger couldn't bind it;
                         // a faint dot under the pointer offers one.
                         let c = egui::pos2(bp_x, y + row_h / 2.0);
@@ -3790,6 +3999,10 @@ impl App {
                     hide_folded_lines(&mut job, &hidden);
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
+                if vim_block {
+                    // Vim's normal and visual modes draw a block cursor instead.
+                    ui.visuals_mut().text_cursor.stroke.color = Color32::TRANSPARENT;
+                }
                 // Extra selections are painted behind the text, in this slot.
                 let sel_slot = ui.painter().add(egui::Shape::Noop);
                 let output = TextEdit::multiline(&mut d.text)
@@ -3801,8 +4014,8 @@ impl App {
                     .desired_rows(1)
                     // While a column is dragged out the TextEdit must not drag-select on its own.
                     .interactive(col_anchor.is_none())
-                    // Escape belongs to the editor while there are extra cursors (it removes them).
-                    .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: multi })
+                    // Escape belongs to the editor while there are extra cursors (it removes them), and to Vim.
+                    .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: multi || settings.vim_mode })
                     .layouter(&mut layouter)
                     .show(ui);
                 let ctx = ui.ctx().clone();
@@ -3833,6 +4046,12 @@ impl App {
                 if has_extra_cursors(&ctx, view, &d.text) || col_anchor.is_some() {
                     let cur = load_cursors(&ctx, view, &d.text);
                     paint_cursors(ui, sel_slot, &output.galley, output.galley_pos, &d.text, &cur, col_anchor.is_some());
+                }
+                if vim_moved {
+                    if let Some(r) = output.cursor_range {
+                        let at = output.galley.pos_from_cursor(r.primary).translate(output.galley_pos.to_vec2());
+                        ui.scroll_to_rect(at.expand2(Vec2::new(char_w * 4.0, row_h * 2.0)), None);
+                    }
                 }
                 output
             })
@@ -3996,6 +4215,15 @@ impl App {
         let gpos = te.galley_pos;
         let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         let painter = ui.painter_at(viewport);
+        // Vim's block cursor
+        if vim_block && is_focused && te.response.has_focus() {
+            if let Some(c) = te.cursor_range.and_then(|r| self.vim.block_cursor(r.primary.index.0)) {
+                let at = galley.pos_from_cursor(CCursor::new(c)).translate(gpos.to_vec2());
+                let w = d.text.chars().nth(c).filter(|ch| *ch != '\n').map(|ch| ui.fonts_mut(|f| f.glyph_width(&font, ch))).unwrap_or(char_w).max(char_w * 0.6);
+                let r = egui::Rect::from_min_size(at.min, Vec2::new(w, at.height().max(row_h * 0.9)));
+                painter.rect_filled(r, 1.5, accent.gamma_multiply(0.55));
+            }
+        }
         // Squiggles under problems (hints stay quiet, they show on hover)
         let diags: Vec<lsp::Diag> = path.as_ref().and_then(|p| self.lsp.diags.get(p)).cloned().unwrap_or_default();
         let enc = path.as_ref().map(|p| self.lsp.encoding(p)).unwrap_or(lsp::Enc::Utf16);
@@ -4538,7 +4766,7 @@ impl App {
                 ("Change the colors", Cmd::PickTheme),
             ];
             for (label, cmd) in rows {
-                let s = COMMANDS.iter().find(|c| c.0 == cmd).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                let s = self.shortcut_text(ui.ctx(), cmd);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(300.0, 34.0), Sense::click());
                 let vis = ui.visuals();
                 let bg = if resp.hovered() { accent.gamma_multiply(0.16) } else { vis.faint_bg_color };
@@ -4571,9 +4799,13 @@ impl App {
             ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, text, font, fg);
             resp.on_hover_text(tip).clicked()
         };
+        let vim_line = if self.settings.vim_mode && is_focused { self.vim.cmdline.clone() } else { None };
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if let (Some(i), Some(ws)) = (active, &self.ws) {
+            if let Some((prompt, text)) = &vim_line {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("{prompt}{text}▏")).monospace().size(12.5).color(accent));
+            } else if let (Some(i), Some(ws)) = (active, &self.ws) {
                 if let Some(p) = &self.docs[i].path {
                     ui.add_space(6.0);
                     ui.label(RichText::new(ws.rel(p).replace('/', "  /  ")).size(11.5).weak());
@@ -4584,6 +4816,18 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
+                if self.settings.vim_mode && active.is_some() {
+                    let (mode, pending) = if is_focused { (self.vim.mode, self.vim.pending()) } else { (vim::Mode::Normal, String::new()) };
+                    let text = if pending.is_empty() { mode.label().to_string() } else { format!("{}  {pending}", mode.label()) };
+                    let color = match mode {
+                        vim::Mode::Normal => accent,
+                        vim::Mode::Insert => Color32::from_rgb(120, 200, 130),
+                        _ => Color32::from_rgb(230, 160, 80),
+                    };
+                    if chip(ui, text, Some(color), "Vim mode (click for settings)") {
+                        self.pending_cmds.push(Cmd::OpenSettings);
+                    }
+                }
                 if let Some(i) = active {
                     let d = &self.docs[i];
                     let (syntax, crlf, cur) = (d.syntax.clone(), d.line_ending_crlf, cursor);
@@ -5052,6 +5296,44 @@ fn hide_folded_lines(job: &mut egui::text::LayoutJob, hidden: &[(usize, usize)])
     job.sections = out;
 }
 
+/// The Vim key for a key press, or None to leave it to the text widget (and the app's shortcuts).
+/// Insert mode only takes Esc; printable keys arrive as text events.
+fn vim_key(key: Key, m: Modifiers, insert: bool, completing: bool) -> Option<vim::VKey> {
+    use vim::VKey;
+    if m.mac_cmd || (m.command && cfg!(target_os = "macos")) {
+        return None;
+    }
+    if m.ctrl {
+        return match key {
+            Key::OpenBracket => Some(VKey::Esc),
+            Key::R | Key::D | Key::U | Key::F | Key::B | Key::A | Key::X if !insert => Some(VKey::Ctrl(key.name().chars().next()?.to_ascii_lowercase())),
+            _ => None,
+        };
+    }
+    if insert {
+        return (key == Key::Escape && !m.alt && !completing).then_some(VKey::Esc);
+    }
+    if m.alt || (m.shift && !matches!(key, Key::Enter | Key::Escape)) {
+        return None;
+    }
+    Some(match key {
+        Key::Escape => VKey::Esc,
+        Key::Enter => VKey::Enter,
+        Key::Backspace => VKey::Backspace,
+        Key::Delete => VKey::Delete,
+        Key::Tab => VKey::Tab,
+        Key::ArrowLeft => VKey::Left,
+        Key::ArrowRight => VKey::Right,
+        Key::ArrowUp => VKey::Up,
+        Key::ArrowDown => VKey::Down,
+        Key::Home => VKey::Home,
+        Key::End => VKey::End,
+        Key::PageUp => VKey::PageUp,
+        Key::PageDown => VKey::PageDown,
+        _ => return None,
+    })
+}
+
 fn is_dark(t: &syntect::highlighting::Theme) -> bool {
     t.settings.background.map(|c| (0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32) < 128.0).unwrap_or(true)
 }
@@ -5410,6 +5692,37 @@ impl eframe::App for App {
                         self.pending_cmds.push(Cmd::ShowGit);
                     }
                 }
+                if let Some(live) = &self.live {
+                    let text = format!("Live · {}", live.port());
+                    let font = FontId::proportional(12.0);
+                    let tw = ui.painter().layout_no_wrap(text.clone(), font.clone(), Color32::WHITE).size().x;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 34.0, 24.0), Sense::click());
+                    ui.painter().rect_filled(rect, 12.0, if resp.hovered() { card.lerp_to_gamma(accent, 0.15) } else { card });
+                    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.left_center() + Vec2::new(14.0, 0.0), Vec2::splat(14.0)), Icon::Broadcast, Color32::from_rgb(120, 200, 130));
+                    ui.painter().text(rect.left_center() + Vec2::new(25.0, 0.0), egui::Align2::LEFT_CENTER, text, font, ui.visuals().text_color());
+                    let n = live.clients();
+                    let php = match live.php_path() { Some(p) => format!("PHP: {}", p.display()), None => "PHP: not installed".into() };
+                    let tip = format!("{}\nServing {}\n{php}\n{n} browser tab{} live\nClick to open · right-click for more", live.url_for(None), live.root().display(), if n == 1 { "" } else { "s" });
+                    let resp = resp.on_hover_text(tip);
+                    if resp.clicked() {
+                        self.pending_cmds.push(Cmd::OpenLiveRoot);
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Open in Browser").clicked() {
+                            self.pending_cmds.push(Cmd::OpenLiveRoot);
+                        }
+                        if ui.button("Open Current File").clicked() {
+                            self.pending_cmds.push(Cmd::GoLive);
+                        }
+                        if ui.button("Copy Address").clicked() {
+                            ui.ctx().copy_text(live.url_for(None));
+                        }
+                        ui.separator();
+                        if ui.button("Stop Live Server").clicked() {
+                            self.pending_cmds.push(Cmd::StopLive);
+                        }
+                    });
+                }
                 // Search pill, centered in the window
                 let full = ui.max_rect();
                 let pill_w = (full.width() * 0.42).clamp(220.0, 520.0);
@@ -5434,10 +5747,11 @@ impl eframe::App for App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let r = icons::button(ui, Icon::Menu, 30.0, false, "Menu");
+                    let keymap = self.keymap.clone();
                     egui::Popup::menu(&r).show(|ui| {
                         ui.set_min_width(230.0);
                         let mut item = |ui: &mut Ui, label: &str, cmd: Cmd| {
-                            let s = COMMANDS.iter().find(|c| c.0 == cmd).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                            let s = keymap.iter().find(|c| c.0 == cmd).map(|c| ui.ctx().format_shortcut(&c.1)).unwrap_or_default();
                             if ui.add(egui::Button::new(label).shortcut_text(s).frame(false)).clicked() {
                                 self.pending_cmds.push(cmd);
                                 ui.close();
@@ -5475,13 +5789,24 @@ impl eframe::App for App {
                         item(ui, "Zoom In", Cmd::ZoomIn);
                         item(ui, "Zoom Out", Cmd::ZoomOut);
                         ui.separator();
+                        item(ui, "Open with Live Server", Cmd::GoLive);
                         item(ui, "Build a Feature…", Cmd::BuildFeature);
                         item(ui, "All Commands…", Cmd::Palette);
-                        item(ui, "Keyboard Shortcuts", Cmd::Shortcuts);
+                        item(ui, "Settings", Cmd::OpenSettings);
+                        item(ui, "Keyboard Shortcuts", Cmd::OpenKeybindings);
                         item(ui, "Supported Languages", Cmd::ShowLanguages);
                         ui.separator();
                         item(ui, "Quit", Cmd::Quit);
                     });
+                    let kb = self.shortcut_text(ui.ctx(), Cmd::OpenSettings);
+                    if icons::button(ui, Icon::Gear, 30.0, self.settings_screen.is_some(), &format!("Settings ({kb})")).clicked() {
+                        self.pending_cmds.push(Cmd::OpenSettings);
+                    }
+                    let live_on = self.live.is_some();
+                    let tip = if live_on { "Stop Live Server" } else { "Go Live: open this folder in the browser, reloading on save (runs PHP too)" };
+                    if icons::button(ui, Icon::Broadcast, 30.0, live_on, tip).clicked() {
+                        self.pending_cmds.push(if live_on { Cmd::StopLive } else { Cmd::GoLive });
+                    }
                     let busy = self.forge.busy();
                     if icons::button(ui, Icon::Sparkle, 30.0, self.forge.open || busy, if busy { "Building a feature…" } else { "Build a feature" }).clicked() {
                         self.pending_cmds.push(Cmd::BuildFeature);
@@ -5691,9 +6016,11 @@ impl eframe::App for App {
         });
         self.apply_group_actions(actions, &ctx);
 
+        self.run_vim_actions(&ctx);
         if self.palette.is_some() {
             self.palette_ui(&ctx);
         }
+        self.settings_screen_ui(&ctx, accent);
         self.forge_ui(&ctx, accent);
         self.modal_ui(&ctx);
         if let Some(dlg) = &mut self.connect {
@@ -5734,6 +6061,11 @@ impl eframe::App for App {
         for c in std::mem::take(&mut self.pending_cmds) {
             self.run(c, &ctx);
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Stops PHP's server too, so it doesn't outlive the editor.
+        self.live = None;
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

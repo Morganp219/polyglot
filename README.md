@@ -85,7 +85,7 @@ On Linux you may need `libxkbcommon-x11-0` and a desktop with OpenGL.
 | Stop / restart debugging | Shift+F5 / Ctrl/Cmd+Shift+F5 |
 | Step over / into / out | F10 / F11 / Shift+F11 |
 | Toggle breakpoint | F9 |
-| Run and Debug view / debug console | Ctrl/Cmd+Shift+D / Ctrl/Cmd+Shift+Y |
+| Debug console | Ctrl/Cmd+Shift+Y |
 
 ## Code layout
 

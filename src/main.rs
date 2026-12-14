@@ -28,7 +28,10 @@ mod lsp;
 mod debugger;
 mod remote;
 mod remote_ui;
+mod live_server;
 mod workspace;
+mod vim;
+mod keymap;
 
 use std::path::PathBuf;
 
