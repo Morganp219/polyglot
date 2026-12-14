@@ -18,6 +18,7 @@ mod syntax_tree;
 mod icons;
 mod split;
 mod minimap;
+mod multi_cursor;
 mod terminal;
 mod lsp;
 mod workspace;

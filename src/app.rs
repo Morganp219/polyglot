@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::claude::{self, ClaudePanel};
 use crate::edit_ops::{self, Edit};
+use crate::multi_cursor::{self, Cursors, Sel};
 use crate::icons::{self, Icon};
 use crate::split::{self, Edge, GroupId};
 use crate::highlight::{to_color, DocHighlight, Highlighting};
@@ -190,6 +191,7 @@ enum Cmd {
     BuildFeature,
     SplitRight, SplitDown, JoinGroups, FocusNextGroup, FocusGroup1, FocusGroup2, FocusGroup3, MoveToNextGroup, MoveToPrevGroup,
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
+    AddNextOccurrence, SelectAllOccurrences, AddCursorAbove, AddCursorBelow, CursorsAtLineEnds, UndoCursor,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -219,7 +221,10 @@ const NONE: Modifiers = Modifiers::NONE;
 const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::MoveToNextGroup, "View: Move Editor into Next Group", sc(CMD_ALT, Key::ArrowRight)),
     (Cmd::MoveToPrevGroup, "View: Move Editor into Previous Group", sc(CMD_ALT, Key::ArrowLeft)),
+    (Cmd::AddCursorAbove, "Selection: Add Cursor Above", sc(CMD_ALT, Key::ArrowUp)),
+    (Cmd::AddCursorBelow, "Selection: Add Cursor Below", sc(CMD_ALT, Key::ArrowDown)),
     (Cmd::Palette, "Show All Commands", sc(CMD_SHIFT, Key::P)),
+    (Cmd::SelectAllOccurrences, "Selection: Select All Occurrences", sc(CMD_SHIFT, Key::L)),
     (Cmd::ClaudeAddSelection, "Claude Code: Add Selection to Prompt", sc(Modifiers { alt: true, ..Modifiers::COMMAND }, Key::K)),
     (Cmd::ToggleClaude, "Claude Code: Toggle Panel", sc(CMD, Key::Escape)),
     (Cmd::ClaudeNewChat, "Claude Code: New Conversation", None),
@@ -240,11 +245,14 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::DeleteLine, "Edit: Delete Line", sc(CMD_SHIFT, Key::K)),
     (Cmd::PrevTab, "View: Previous Editor", sc(CMD_SHIFT, Key::Tab)),
     (Cmd::DuplicateLine, "Edit: Duplicate Line Down", sc(ALT_SHIFT, Key::ArrowDown)),
+    (Cmd::CursorsAtLineEnds, "Selection: Add Cursors to Line Ends", sc(ALT_SHIFT, Key::I)),
     (Cmd::MoveLineUp, "Edit: Move Line Up", sc(ALT, Key::ArrowUp)),
     (Cmd::MoveLineDown, "Edit: Move Line Down", sc(ALT, Key::ArrowDown)),
     (Cmd::ToggleWrap, "View: Toggle Word Wrap", sc(ALT, Key::Z)),
     (Cmd::TriggerSuggest, "Trigger Suggest", sc(CTRL, Key::Space)),
     (Cmd::QuickOpen, "Go to File…", sc(CMD, Key::P)),
+    (Cmd::AddNextOccurrence, "Selection: Add Next Occurrence", sc(CMD, Key::D)),
+    (Cmd::UndoCursor, "Selection: Undo Last Cursor", sc(CMD, Key::U)),
     (Cmd::SplitRight, "View: Split Editor Right", sc(CMD, Key::Backslash)),
     (Cmd::SplitDown, "View: Split Editor Down", None),
     (Cmd::JoinGroups, "View: Join All Editor Groups", None),
@@ -825,6 +833,8 @@ impl App {
         if let Some(e) = f(&d.text, sel) {
             d.text = e.text;
             d.jump = Some(e.sel);
+            // Line commands act on the primary cursor; the others would point at stale text.
+            clear_cursors(ctx, view);
         }
     }
 
@@ -1109,10 +1119,38 @@ impl App {
             Cmd::MoveToPrevGroup => self.move_to_group(false, ctx),
             Cmd::Fold | Cmd::Unfold | Cmd::ToggleFold | Cmd::FoldAll | Cmd::UnfoldAll => self.fold_cmd(cmd, ctx),
             Cmd::ExpandSelection | Cmd::ShrinkSelection => self.select_cmd(cmd == Cmd::ExpandSelection, ctx),
+            Cmd::AddNextOccurrence | Cmd::SelectAllOccurrences | Cmd::AddCursorAbove | Cmd::AddCursorBelow | Cmd::CursorsAtLineEnds | Cmd::UndoCursor => {
+                self.cursor_cmd(cmd, ctx)
+            }
         }
     }
 
     // -------------------------------------------------------------- folding & selection
+
+    /// Multi-cursor commands: Cmd+D, select all occurrences, cursors above/below, …
+    fn cursor_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
+        let Some(i) = self.active() else { return };
+        let view = self.view_id(self.layout.focused, i);
+        let d = &mut self.docs[i];
+        let cur = load_cursors(ctx, view, &d.text);
+        let next = match cmd {
+            Cmd::AddNextOccurrence => multi_cursor::select_next(&d.text, &cur),
+            Cmd::SelectAllOccurrences => multi_cursor::select_all(&d.text, &cur),
+            Cmd::AddCursorAbove | Cmd::AddCursorBelow => Some(multi_cursor::add_vertical(&d.text, &cur, cmd == Cmd::AddCursorAbove)),
+            Cmd::CursorsAtLineEnds => Some(multi_cursor::line_ends(&d.text, &cur)),
+            Cmd::UndoCursor if cur.len() > 1 => {
+                let mut c = cur.clone();
+                c.sels.pop();
+                Some(c)
+            }
+            _ => None,
+        };
+        let Some(next) = next else { return };
+        let p = next.primary();
+        // The jump moves the primary cursor, scrolls to it and opens folds around it.
+        d.jump = Some((p.anchor, p.head));
+        store_cursors(ctx, view, &d.text, next, false);
+    }
 
     fn fold_cmd(&mut self, cmd: Cmd, ctx: &egui::Context) {
         let Some(i) = self.active() else { return };
@@ -2683,8 +2721,39 @@ impl App {
             line
         };
 
-        // Keys for the suggestion list come before the editor and the Tab handling below.
+        // Several cursors: keys go to every cursor (before the suggestion list, Tab handling and the TextEdit).
         let focused = ui.memory(|m| m.has_focus(view));
+        let multi = has_extra_cursors(ui.ctx(), view, &d.text);
+        if multi && focused && is_focused && self.palette.is_none() {
+            let first_line = load_cursors(ui.ctx(), view, &d.text).sels.iter().map(|s| s.start()).min().map(|c| edit_ops::line_col(&d.text, c).0).unwrap_or(1);
+            if multi_cursor_keys(ui.ctx(), view, &mut d.text, &unit) {
+                d.last_edit = ui.input(|i| i.time);
+                d.folds.shift(first_line.saturating_sub(1), d.text.split('\n').count());
+                self.completion = None;
+            }
+        }
+        let multi = has_extra_cursors(ui.ctx(), view, &d.text);
+
+        // Alt+click adds a cursor, Shift+Alt+drag selects a column (box) of text.
+        let pre_primary = primary_sel(ui.ctx(), view);
+        let col_id = view.with("column-drag");
+        let (press, alt, shift, down, pointer) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.modifiers.alt, i.modifiers.shift, i.pointer.primary_down(), i.pointer.interact_pos()));
+        let last_geom = ui.ctx().data(|m| m.get_temp::<(egui::Rect, egui::Pos2)>(view.with("text-geom")));
+        if press && alt && shift {
+            if let (Some(pt), Some((rect, gpos))) = (pointer, last_geom) {
+                if rect.contains(pt) {
+                    ui.ctx().data_mut(|m| m.insert_temp(col_id, pt - gpos));
+                }
+            }
+        }
+        let col_anchor = ui.ctx().data(|m| m.get_temp::<Vec2>(col_id)).filter(|_| down);
+        if col_anchor.is_none() {
+            ui.ctx().data_mut(|m| m.remove_temp::<Vec2>(col_id));
+        }
+        let mut col_focus = false;
+
+        // Keys for the suggestion list come before the editor and the Tab handling below.
         let mut take_focus = false;
         let mut accept = None;
         if focused && self.palette.is_none() {
@@ -2895,16 +2964,51 @@ impl App {
                     hide_folded_lines(&mut job, &hidden);
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                TextEdit::multiline(&mut d.text)
+                // Extra selections are painted behind the text, in this slot.
+                let sel_slot = ui.painter().add(egui::Shape::Noop);
+                let output = TextEdit::multiline(&mut d.text)
                     .id(view)
                     .code_editor()
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::symmetric(0, 2))
                     .desired_width(if wrap { ui.available_width() } else { f32::INFINITY })
                     .desired_rows(1)
-                    .lock_focus(true)
+                    // While a column is dragged out the TextEdit must not drag-select on its own.
+                    .interactive(col_anchor.is_none())
+                    // Escape belongs to the editor while there are extra cursors (it removes them).
+                    .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: multi })
                     .layouter(&mut layouter)
-                    .show(ui)
+                    .show(ui);
+                let ctx = ui.ctx().clone();
+                ctx.data_mut(|m| m.insert_temp(view.with("text-geom"), (output.response.rect, output.galley_pos)));
+                let over_text = pointer.is_some_and(|pt| output.response.rect.contains(pt) && ui.clip_rect().contains(pt));
+                if let (Some(anchor), Some(pt)) = (col_anchor, pointer) {
+                    let cur = column_cursors(&output.galley, &d.text, anchor, pt - output.galley_pos);
+                    store_cursors(&ctx, view, &d.text, cur, true);
+                    ctx.memory_mut(|m| m.request_focus(view));
+                    col_focus = true;
+                } else if press && over_text && alt && !shift {
+                    // The TextEdit already put its caret at the click; keep the old one as an extra cursor.
+                    let clicked = primary_sel(&ctx, view);
+                    let mut cur = load_cursors(&ctx, view, &d.text);
+                    *cur.sels.last_mut().unwrap() = pre_primary;
+                    if let Some(k) = cur.sels.iter().position(|s| s.is_empty() && s.head == clicked.head).filter(|_| cur.len() > 1) {
+                        // Alt+click on an existing cursor removes it.
+                        cur.sels.remove(k);
+                        store_cursors(&ctx, view, &d.text, cur, true);
+                    } else {
+                        cur.sels.push(clicked);
+                        cur.normalize();
+                        store_cursors(&ctx, view, &d.text, cur, true);
+                    }
+                } else if press && over_text && !alt {
+                    clear_cursors(&ctx, view);
+                }
+                if has_extra_cursors(&ctx, view, &d.text) || col_anchor.is_some() {
+                    let cur = load_cursors(&ctx, view, &d.text);
+                    paint_cursors(ui, sel_slot, &output.galley, output.galley_pos, &d.text, &cur, col_anchor.is_some());
+                }
+                output
             })
             .inner
         })).inner;
@@ -2999,7 +3103,7 @@ impl App {
                 g.cursor = c;
             }
         }
-        if take_focus {
+        if take_focus || col_focus {
             self.layout.focused = gid;
         }
 
@@ -3393,7 +3497,9 @@ impl App {
                         self.pending_cmds.push(Cmd::TabSize);
                     }
                     chip(ui, if crlf { "CRLF".into() } else { "LF".into() }, None, "Line endings");
-                    if chip(ui, format!("{}:{}", cur.0, cur.1), None, "Go to line") {
+                    let n = load_cursors(ui.ctx(), self.view_id(gid, i), &self.docs[i].text).len();
+                    let pos = if n > 1 { format!("{}:{}  ·  {n} cursors", cur.0, cur.1) } else { format!("{}:{}", cur.0, cur.1) };
+                    if chip(ui, pos, None, "Go to line (Esc leaves only the main cursor)") {
                         self.layout.focused = gid;
                         self.pending_cmds.push(Cmd::GotoLine);
                     }
@@ -3800,6 +3906,246 @@ fn hide_folded_lines(job: &mut egui::text::LayoutJob, hidden: &[(usize, usize)])
 
 fn is_dark(t: &syntect::highlighting::Theme) -> bool {
     t.settings.background.map(|c| (0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32) < 128.0).unwrap_or(true)
+}
+
+/// Extra cursors of one editor view, kept in egui memory next to its TextEdit state.
+/// `text_len` guards against edits made elsewhere (another pane, undo, a command):
+/// when the text changed under them, the extra cursors are dropped.
+#[derive(Clone, Default)]
+struct MultiState {
+    cursors: Cursors,
+    text_len: usize,
+}
+
+fn multi_id(view: Id) -> Id {
+    view.with("multi-cursor")
+}
+
+/// The primary selection of a TextEdit as (anchor, head).
+fn primary_sel(ctx: &egui::Context, view: Id) -> Sel {
+    egui::text_edit::TextEditState::load(ctx, view)
+        .and_then(|s| s.cursor.char_range())
+        .map(|r| Sel::new(r.secondary.index.0, r.primary.index.0))
+        .unwrap_or_default()
+}
+
+/// Whether a view has more than one cursor right now.
+fn has_extra_cursors(ctx: &egui::Context, view: Id, text: &str) -> bool {
+    ctx.data(|m| m.get_temp::<MultiState>(multi_id(view))).is_some_and(|ms| ms.text_len == text.len() && ms.cursors.len() > 1)
+}
+
+/// All cursors of a view: the stored extra ones plus the TextEdit's own (primary) cursor.
+fn load_cursors(ctx: &egui::Context, view: Id, text: &str) -> Cursors {
+    let primary = primary_sel(ctx, view);
+    match ctx.data(|m| m.get_temp::<MultiState>(multi_id(view))) {
+        Some(ms) if ms.text_len == text.len() && ms.cursors.len() > 1 => {
+            let mut c = ms.cursors;
+            *c.sels.last_mut().unwrap() = primary;
+            c.clamp(text.chars().count());
+            c
+        }
+        _ => Cursors::one(primary),
+    }
+}
+
+/// Remember a view's cursors; with `set_primary` also move the TextEdit's own cursor.
+fn store_cursors(ctx: &egui::Context, view: Id, text: &str, cursors: Cursors, set_primary: bool) {
+    if set_primary {
+        let p = cursors.primary();
+        let mut st = egui::text_edit::TextEditState::load(ctx, view).unwrap_or_default();
+        st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(p.anchor), CCursor::new(p.head))));
+        st.store(ctx, view);
+    }
+    if cursors.len() > 1 {
+        ctx.data_mut(|m| m.insert_temp(multi_id(view), MultiState { cursors, text_len: text.len() }));
+    } else {
+        clear_cursors(ctx, view);
+    }
+}
+
+fn clear_cursors(ctx: &egui::Context, view: Id) {
+    ctx.data_mut(|m| m.remove_temp::<MultiState>(multi_id(view)));
+}
+
+/// Keyboard input for a view with several cursors. Typing, deleting, caret movement and
+/// the clipboard are taken out of egui's queue (so the TextEdit never sees them) and
+/// applied at every cursor. Returns true when the text changed.
+fn multi_cursor_keys(ctx: &egui::Context, view: Id, text: &mut String, unit: &str) -> bool {
+    use egui::Event;
+    use multi_cursor::{Motion, Reach};
+    let mac = cfg!(target_os = "macos");
+    let mut cur = load_cursors(ctx, view, text);
+    if cur.len() < 2 {
+        return false;
+    }
+    let events = ctx.input_mut(|i| {
+        let mut taken = Vec::new();
+        i.events.retain(|e| {
+            let take = match e {
+                Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
+                Event::Key { key, pressed: true, modifiers, .. } => match key {
+                    Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End => true,
+                    Key::Backspace | Key::Delete | Key::Enter | Key::Tab | Key::Escape => !modifiers.ctrl || !mac,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if take {
+                taken.push(e.clone());
+            }
+            !take
+        });
+        taken
+    });
+    let mut changed = false;
+    for e in events {
+        let edit: Option<(String, Cursors)> = match e {
+            Event::Text(t) if t != "
+" && t != "
+" => Some(multi_cursor::insert(text, &cur, &t)),
+            Event::Paste(t) => Some(multi_cursor::paste(text, &cur, &t)),
+            Event::Copy => {
+                ctx.copy_text(multi_cursor::copy(text, &cur));
+                None
+            }
+            Event::Cut => {
+                let (t, c, clip) = multi_cursor::cut(text, &cur);
+                ctx.copy_text(clip);
+                Some((t, c))
+            }
+            Event::Key { key, modifiers: m, .. } => {
+                // Word steps use Alt on macOS and Ctrl elsewhere; Cmd on macOS goes to line/document edges.
+                let word = if mac { m.alt } else { m.ctrl };
+                let edge = mac && m.mac_cmd;
+                match key {
+                    Key::Escape => {
+                        // Back to the primary cursor alone.
+                        cur = Cursors::one(cur.primary());
+                        ctx.memory_mut(|mem| mem.request_focus(view));
+                        None
+                    }
+                    Key::Enter => Some(multi_cursor::newline(text, &cur, unit)),
+                    Key::Tab if m.shift => Some(multi_cursor::outdent(text, &cur, unit)),
+                    Key::Tab => Some(multi_cursor::indent(text, &cur, unit)),
+                    Key::Backspace | Key::Delete => {
+                        let reach = if edge { Reach::Line } else if word { Reach::Word } else { Reach::Char };
+                        Some(multi_cursor::delete(text, &cur, key == Key::Delete, reach))
+                    }
+                    _ => {
+                        let motion = match key {
+                            Key::ArrowLeft if edge => Motion::Home,
+                            Key::ArrowRight if edge => Motion::End,
+                            Key::ArrowUp if edge => Motion::DocStart,
+                            Key::ArrowDown if edge => Motion::DocEnd,
+                            Key::ArrowLeft if word => Motion::WordLeft,
+                            Key::ArrowRight if word => Motion::WordRight,
+                            Key::ArrowLeft => Motion::Left,
+                            Key::ArrowRight => Motion::Right,
+                            Key::ArrowUp => Motion::Up,
+                            Key::ArrowDown => Motion::Down,
+                            Key::Home if m.command => Motion::DocStart,
+                            Key::End if m.command => Motion::DocEnd,
+                            Key::Home => Motion::Home,
+                            _ => Motion::End,
+                        };
+                        cur = multi_cursor::move_all(text, &cur, motion, m.shift);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some((t, c)) = edit {
+            if t != *text {
+                *text = t;
+                changed = true;
+            }
+            cur = c;
+        }
+    }
+    store_cursors(ctx, view, text, cur, true);
+    changed
+}
+
+/// Shift+Alt+drag: one selection per line between `a` and `b` (galley coordinates), spanning
+/// the same horizontal stretch on every line. Lines too short to reach it are skipped.
+fn column_cursors(galley: &egui::Galley, text: &str, a: Vec2, b: Vec2) -> Cursors {
+    let chars: Vec<char> = text.chars().collect();
+    let lines = multi_cursor::Lines::new(&chars);
+    let la = lines.line_of(galley.cursor_from_pos(a).index.0.min(chars.len()));
+    let lb = lines.line_of(galley.cursor_from_pos(b).index.0.min(chars.len()));
+    let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+    // The line under the pointer comes last, so it is the primary cursor.
+    let order: Vec<usize> = if la <= lb { (la..=lb).collect() } else { (lb..=la).rev().collect() };
+    let mut sels = Vec::new();
+    for l in order {
+        let (ls, le) = (lines.start(l), lines.end(l));
+        let r = galley.pos_from_cursor(CCursor::new(ls));
+        if r.height() < 1.0 {
+            continue; // folded away
+        }
+        let end_x = galley.pos_from_cursor(CCursor::new(le)).left();
+        if x1 - x0 > 1.0 && end_x < x0 - 1.0 {
+            continue;
+        }
+        let y = r.center().y;
+        let pick = |x: f32| galley.cursor_from_pos(Vec2::new(x, y)).index.0.clamp(ls, le);
+        sels.push(Sel::new(pick(a.x), pick(b.x)));
+    }
+    if sels.is_empty() {
+        return Cursors::one(Sel::caret(galley.cursor_from_pos(b).index.0.min(chars.len())));
+    }
+    Cursors::new(sels)
+}
+
+/// Draw the cursors egui's TextEdit doesn't know about: selections go into `slot` (behind
+/// the text), carets on top. The primary cursor is drawn by the TextEdit itself, unless
+/// `with_primary` (the TextEdit is not interactive during a column drag).
+fn paint_cursors(ui: &Ui, slot: egui::layers::ShapeIdx, galley: &egui::Galley, gpos: egui::Pos2, text: &str, cur: &Cursors, with_primary: bool) {
+    let clip = ui.clip_rect();
+    let fill = ui.visuals().selection.bg_fill;
+    let stroke = ui.visuals().text_cursor.stroke;
+    let n = cur.len();
+    let mut shapes = Vec::new();
+    let mut lines = None;
+    let pos = |c: usize| galley.pos_from_cursor(CCursor::new(c)).translate(gpos.to_vec2());
+    let visible = |r: egui::Rect| r.height() >= 1.0 && r.bottom() >= clip.top() && r.top() <= clip.bottom();
+    for (k, s) in cur.sels.iter().enumerate() {
+        if k + 1 == n && !with_primary {
+            continue;
+        }
+        let (a, b) = (pos(s.start()), pos(s.end()));
+        if b.bottom() < clip.top() || a.top() > clip.bottom() {
+            continue;
+        }
+        if !s.is_empty() {
+            let lines = lines.get_or_insert_with(|| {
+                let chars: Vec<char> = text.chars().collect();
+                multi_cursor::Lines::new(&chars)
+            });
+            let (l0, l1) = (lines.line_of(s.start()), lines.line_of(s.end()));
+            for l in l0..=l1 {
+                let (x, y) = (pos(s.start().max(lines.start(l))), pos(s.end().min(lines.end(l))));
+                if !visible(x) {
+                    continue;
+                }
+                // A selected line break shows as a little extra width.
+                let tail = if l < l1 { x.height() * 0.3 } else { 0.0 };
+                if (x.top() - y.top()).abs() < 1.0 {
+                    shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(x.min, egui::pos2(y.left() + tail, x.bottom())), 0.0, fill));
+                } else {
+                    // A wrapped line: first and last row of it.
+                    shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(x.min, egui::pos2(gpos.x + galley.rect.right(), x.bottom())), 0.0, fill));
+                    shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(gpos.x, y.top()), egui::pos2(y.left() + tail, y.bottom())), 0.0, fill));
+                }
+            }
+        }
+        let h = pos(s.head);
+        if visible(h) {
+            ui.painter().line_segment([egui::pos2(h.left(), h.top()), egui::pos2(h.left(), h.bottom())], stroke);
+        }
+    }
+    ui.painter().set(slot, egui::Shape::Vec(shapes));
 }
 
 /// Read the selection of a TextEdit from egui memory.
