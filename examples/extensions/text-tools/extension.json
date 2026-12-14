@@ -1,0 +1,19 @@
+{
+  "id": "text-tools",
+  "name": "Text Tools",
+  "version": "0.1.0",
+  "description": "Everyday text commands built from ordinary shell tools: sort, dedupe, case, JSON, word count.",
+  "author": "Polyglot examples",
+  "contributes": {
+    "snippets": [{ "language": "*", "path": "snippets/all.json" }],
+    "commands": [
+      { "title": "Text: Sort Lines", "run": "sort", "output": "replaceSelection" },
+      { "title": "Text: Remove Duplicate Lines", "run": "awk '!seen[$0]++'", "output": "replaceSelection" },
+      { "title": "Text: UPPER CASE", "run": "tr '[:lower:]' '[:upper:]'", "output": "replaceSelection" },
+      { "title": "Text: lower case", "run": "tr '[:upper:]' '[:lower:]'", "output": "replaceSelection" },
+      { "title": "Text: Format JSON", "run": "python3 -m json.tool --indent 2", "output": "replaceSelection", "languages": ["JSON", "json"] },
+      { "title": "Text: Count Words", "run": "wc -w | tr -d ' ' | sed 's/$/ words/'", "output": "message" },
+      { "title": "Text: Insert Date", "run": "date +%Y-%m-%d", "output": "insert", "key": "Ctrl+Alt+D" }
+    ]
+  }
+}

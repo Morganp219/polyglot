@@ -1,0 +1,17 @@
+{
+  "Public function": {
+    "prefix": "pubfn",
+    "body": ["pub fn ${1:name}(${2}) -> ${3:Nil} {", "  $0", "}"],
+    "description": "pub fn"
+  },
+  "Case expression": {
+    "prefix": "case",
+    "body": ["case ${1:value} {", "  ${2:_} -> $0", "}"],
+    "description": "case … { … }"
+  },
+  "Main": {
+    "prefix": "main",
+    "body": ["import gleam/io", "", "pub fn main() {", "  io.println(\"${1:Hello, world!}\")", "}"],
+    "description": "main function"
+  }
+}

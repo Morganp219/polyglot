@@ -173,6 +173,9 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 /// LSP language id for a file, from its extension (or name), falling back to the syntax name.
 pub fn language_id(path: &Path, syntax: &str) -> Option<&'static str> {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if let Some((id, _)) = crate::extensions::language_for(path) {
+        return Some(id);
+    }
     if name == "dockerfile" || name.starts_with("dockerfile.") {
         return Some("dockerfile");
     }
@@ -251,7 +254,7 @@ pub fn language_id(path: &Path, syntax: &str) -> Option<&'static str> {
         "Swift" => "swift",
         "Ruby" => "ruby",
         "Bourne Again Shell (bash)" => "shellscript",
-        _ => return None,
+        other => return crate::extensions::language_for_grammar(other),
     })
 }
 
@@ -672,6 +675,13 @@ impl Lsp {
             let (cmd, args) = entry.as_ref()?;
             let path = if Path::new(cmd).is_absolute() { Some(PathBuf::from(cmd)) } else { which(cmd, &self.dirs) };
             return path.map(|p| ServerSpec { name: cmd.rsplit('/').next().unwrap_or(cmd).to_string(), cmd: p, args: args.clone() });
+        }
+        // Then a server an extension provides.
+        if let Some((cmd, args)) = crate::extensions::server_for(lang) {
+            let path = if Path::new(&cmd).is_absolute() { Some(PathBuf::from(&cmd)) } else { which(&cmd, &self.dirs) };
+            if let Some(p) = path {
+                return Some(ServerSpec { name: cmd.rsplit('/').next().unwrap_or(&cmd).to_string(), cmd: p, args });
+            }
         }
         for cand in candidates(lang) {
             let mut path = which(cand.bin, &self.dirs);

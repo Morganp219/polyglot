@@ -1,0 +1,22 @@
+{
+  "id": "gleam",
+  "name": "Gleam",
+  "version": "0.1.0",
+  "description": "Gleam language support: highlighting, snippets, the Gleam language server, and run / test / format commands.",
+  "author": "Polyglot examples",
+  "contributes": {
+    "languages": [
+      { "id": "gleam", "name": "Gleam", "extensions": ["gleam"], "lineComment": "//" }
+    ],
+    "grammars": ["syntaxes/gleam.sublime-syntax"],
+    "snippets": [{ "language": "gleam", "path": "snippets/gleam.json" }],
+    "languageServers": [
+      { "languages": ["gleam"], "command": "gleam", "args": ["lsp"] }
+    ],
+    "commands": [
+      { "title": "Gleam: Run Project", "run": "gleam run", "languages": ["gleam"], "save": true, "key": "Ctrl+Alt+R" },
+      { "title": "Gleam: Test Project", "run": "gleam test", "languages": ["gleam"], "save": true },
+      { "title": "Gleam: Format File", "run": "gleam format --stdin", "output": "replaceDocument", "languages": ["gleam"] }
+    ]
+  }
+}

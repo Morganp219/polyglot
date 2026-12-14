@@ -13,6 +13,7 @@ mod claude_cli;
 mod claude;
 mod devices;
 mod edit_ops;
+mod extensions;
 mod forge;
 mod git;
 mod highlight;

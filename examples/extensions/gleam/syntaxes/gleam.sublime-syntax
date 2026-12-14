@@ -1,0 +1,45 @@
+%YAML 1.2
+---
+# A compact Gleam grammar for Polyglot's example extension.
+name: Gleam
+file_extensions: [gleam]
+scope: source.gleam
+
+variables:
+  ident: '[a-z_][a-zA-Z0-9_]*'
+  upper: '[A-Z][a-zA-Z0-9_]*'
+
+contexts:
+  main:
+    - match: '///?.*$'
+      scope: comment.line.double-slash.gleam
+    - match: '"'
+      scope: punctuation.definition.string.begin.gleam
+      push: string
+    - match: '@{{ident}}'
+      scope: storage.modifier.attribute.gleam
+    - match: '\b(import|pub|fn|type|const|let|assert|use|case|if|todo|panic|as|opaque|echo)\b'
+      scope: keyword.control.gleam
+    - match: '\b(True|False|Nil|Ok|Error)\b'
+      scope: constant.language.gleam
+    - match: '\b(fn)\s+({{ident}})'
+      captures:
+        1: keyword.control.gleam
+        2: entity.name.function.gleam
+    - match: '\b{{upper}}\b'
+      scope: entity.name.type.gleam
+    - match: '\b({{ident}})\s*(?=\()'
+      captures:
+        1: variable.function.gleam
+    - match: '\b(0[bB][01_]+|0[oO][0-7_]+|0[xX][0-9a-fA-F_]+|[0-9][0-9_]*(\.[0-9_]*)?([eE]-?[0-9]+)?)\b'
+      scope: constant.numeric.gleam
+    - match: '(\|>|->|<-|\.\.|<>|==|!=|<=\.?|>=\.?|<\.?|>\.?|[+\-*/]\.?|%|&&|\|\||=)'
+      scope: keyword.operator.gleam
+
+  string:
+    - meta_scope: string.quoted.double.gleam
+    - match: '\\.'
+      scope: constant.character.escape.gleam
+    - match: '"'
+      scope: punctuation.definition.string.end.gleam
+      pop: true
