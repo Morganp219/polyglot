@@ -10,6 +10,7 @@
 mod app;
 mod claude_cli;
 mod claude;
+mod devices;
 mod edit_ops;
 mod forge;
 mod git;
