@@ -21,6 +21,8 @@ use crate::syntax_tree::{self, FoldRange, FoldWorker, Lang};
 use crate::terminal::{PanelAction, Terminal};
 use crate::git::{self, Kind, LineMark};
 use crate::lsp::{self, Lsp};
+use crate::remote::{self, fs as rfs};
+use crate::remote_ui;
 use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspace};
 
 #[path = "forge_ui.rs"]
@@ -51,6 +53,8 @@ pub struct Settings {
     pub minimap: bool,
     /// Language servers for completions, go to definition, hover and diagnostics.
     pub lsp: bool,
+    /// Remote folders opened recently, as `ssh://host/path`.
+    pub recent_remotes: Vec<String>,
     /// Format the file with its language server when saving (File: Save).
     pub format_on_save: bool,
 }
@@ -73,6 +77,7 @@ impl Default for Settings {
             claude_path: None,
             minimap: true,
             lsp: true,
+            recent_remotes: vec![],
             format_on_save: true,
         }
     }
@@ -194,7 +199,7 @@ enum Cmd {
     Fold, Unfold, ToggleFold, FoldAll, UnfoldAll, ExpandSelection, ShrinkSelection,
     ToggleTerminal, NewTerminal, KillTerminal, ClearTerminal,
     ShowGit, GitCommit, GitPull, GitPush, GitRefresh, GitStageAll,
-    BuildFeature,
+    BuildFeature, ConnectSsh,
     ToggleDevices, DevicesStop,
     SplitRight, SplitDown, JoinGroups, FocusNextGroup, FocusGroup1, FocusGroup2, FocusGroup3, MoveToNextGroup, MoveToPrevGroup,
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
@@ -274,6 +279,7 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::NewFile, "File: New Untitled File", sc(CMD, Key::N)),
     (Cmd::OpenFolder, "File: Open Folder…", sc(CMD, Key::O)),
     (Cmd::OpenFile, "File: Open File…", None),
+    (Cmd::ConnectSsh, "Remote: Connect to SSH Host…", None),
     (Cmd::Save, "File: Save", sc(CMD, Key::S)),
     (Cmd::SaveAll, "File: Save All", None),
     (Cmd::CloseTab, "View: Close Editor", sc(CMD, Key::W)),
@@ -470,6 +476,8 @@ pub struct App {
     lsp: Lsp,
     completion: Option<Completion>,
     hover: HoverState,
+    /// "Connect to SSH Host…" dialog, also shown while a remote folder connects.
+    connect: Option<remote_ui::ConnectDialog>,
     /// A format request in flight (Format Document, or format on save).
     formatting: Option<PendingFormat>,
     /// The rename box (F2).
@@ -616,9 +624,16 @@ impl App {
             lsp: Lsp::new(cc.egui_ctx.clone()),
             completion: None,
             hover: HoverState::default(),
+            connect: None,
             formatting: None,
             rename: None,
         };
+        // `polyglot ssh://host/path`: connect in the background, the dialog shows progress.
+        if let Some(uri) = start.folder.as_ref().filter(|f| remote::is_remote(f)) {
+            app.connect = Some(remote_ui::ConnectDialog::connecting(&uri.to_string_lossy(), &cc.egui_ctx));
+            app.refresh_git();
+            return app;
+        }
         let folder = start.folder.clone().or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir())).or_else(|| std::env::current_dir().ok());
         if let Some(f) = &start.file {
             // Open the file first so the folder's README doesn't take the focus.
@@ -648,17 +663,26 @@ impl App {
     // -------------------------------------------------------------- files & docs
 
     fn open_folder(&mut self, dir: PathBuf) {
-        let dir = dir.canonicalize().unwrap_or(dir);
+        let is_remote = remote::is_remote(&dir);
+        let dir = if is_remote { dir } else { dir.canonicalize().unwrap_or(dir) };
         let mut ws = Workspace::open(dir.clone());
         ws.expanded.insert(dir.clone());
         self.ws = Some(ws);
-        self.settings.last_folder = Some(dir.clone());
+        if is_remote {
+            // Remote folders aren't reopened at startup (that would need the network); they're one click away instead.
+            let uri = dir.to_string_lossy().into_owned();
+            self.settings.recent_remotes.retain(|r| *r != uri);
+            self.settings.recent_remotes.insert(0, uri);
+            self.settings.recent_remotes.truncate(8);
+        } else {
+            self.settings.last_folder = Some(dir.clone());
+        }
         self.search.results.clear();
         self.git.checked_for = None;
         self.git.rx = None;
         self.refresh_git();
         // Open the README like most editors do on a fresh folder.
-        if self.docs.is_empty() {
+        if self.docs.is_empty() && !is_remote {
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 if let Some(readme) = rd.filter_map(Result::ok).map(|e| e.path()).find(|p| {
                     p.file_name().map(|n| n.to_string_lossy().to_lowercase().starts_with("readme")).unwrap_or(false)
@@ -675,7 +699,7 @@ impl App {
             self.selected = Some(path.to_path_buf());
             return Some(i);
         }
-        let bytes = match std::fs::read(path) {
+        let bytes = match rfs::read(path) {
             Ok(b) => b,
             Err(e) => {
                 self.notify(format!("Cannot open {}: {e}", path.display()));
@@ -773,7 +797,7 @@ impl App {
         let d = &mut self.docs[i];
         let path = d.path.clone().unwrap();
         let out = if d.line_ending_crlf { d.text.replace('\n', "\r\n") } else { d.text.clone() };
-        match std::fs::write(&path, out) {
+        match rfs::write(&path, out) {
             Ok(()) => {
                 d.saved = Saved::of(&d.text);
                 self.git.last = 0.0;
@@ -906,6 +930,10 @@ impl App {
                     self.open_folder(dir);
                 }
             }
+            Cmd::ConnectSsh => {
+                let host = self.ws.as_ref().and_then(|w| remote::host_of(&w.root)).unwrap_or_default();
+                self.connect = Some(remote_ui::ConnectDialog::new(&host, ""));
+            }
             Cmd::OpenFile => {
                 if let Some(files) = rfd::FileDialog::new().pick_files() {
                     for f in files {
@@ -953,7 +981,7 @@ impl App {
             Cmd::Revert => {
                 if let Some(i) = self.active() {
                     let d = &mut self.docs[i];
-                    let on_disk = d.path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| {
+                    let on_disk = d.path.as_ref().and_then(|p| rfs::read(p).ok()).map(|b| {
                         let raw = String::from_utf8_lossy(&b).into_owned();
                         if raw.contains("\r\n") { raw.replace("\r\n", "\n") } else { raw }
                     });
@@ -1429,7 +1457,7 @@ impl App {
                             // Bring open, unmodified files up to date with what was pulled.
                             for d in &mut self.docs {
                                 if d.dirty() { continue; }
-                                if let Some(t) = d.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+                                if let Some(t) = d.path.as_ref().and_then(|p| rfs::read_to_string(p).ok()) {
                                     let t = t.replace("\r\n", "\n");
                                     if t != d.text { d.saved = Saved::of(&t); d.text = t; }
                                 }
@@ -1606,7 +1634,7 @@ impl App {
                 ui.add_space(8.0);
             }
         });
-        if let Some(p) = open.filter(|p| p.is_file()) {
+        if let Some(p) = open.filter(|p| rfs::is_file(p)) {
             self.open_file(&p);
         }
         if let Some((what, path)) = action {
@@ -1632,7 +1660,7 @@ impl App {
     fn target_dir(&self) -> Option<PathBuf> {
         let ws = self.ws.as_ref()?;
         Some(match &self.selected {
-            Some(p) if p.is_dir() => p.clone(),
+            Some(p) if rfs::is_dir(p) => p.clone(),
             Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_else(|| ws.root.clone()),
             None => ws.root.clone(),
         })
@@ -1681,7 +1709,7 @@ impl App {
         let mut conflicts = vec![];
         for d in &mut self.docs {
             let Some(p) = &d.path else { continue };
-            let Ok(raw) = std::fs::read_to_string(p) else { continue };
+            let Ok(raw) = rfs::read_to_string(p) else { continue };
             let text = if raw.contains("\r\n") { raw.replace("\r\n", "\n") } else { raw };
             if text == d.text {
                 continue;
@@ -1777,7 +1805,7 @@ impl App {
         match &p.mode {
             PalMode::Files => {
                 if let Some(ws) = &self.ws {
-                    let recent: Vec<&PathBuf> = self.settings.recent.iter().filter(|r| r.starts_with(&ws.root) && r.is_file()).collect();
+                    let recent: Vec<&PathBuf> = self.settings.recent.iter().filter(|r| r.starts_with(&ws.root) && rfs::is_file(r)).collect();
                     if q.is_empty() {
                         for r in &recent {
                             let name = r.file_name().unwrap().to_string_lossy().into_owned();
@@ -2072,6 +2100,9 @@ impl App {
                 if ui.button("Open Folder…").clicked() {
                     self.pending_cmds.push(Cmd::OpenFolder);
                 }
+                if ui.button("Connect to SSH Host…").clicked() {
+                    self.pending_cmds.push(Cmd::ConnectSsh);
+                }
             });
             return;
         };
@@ -2086,7 +2117,7 @@ impl App {
                     self.pending_cmds.push(Cmd::NewFolder);
                 }
                 if icons::small(ui, Icon::NewFile, "New File").clicked() {
-                    let dir = match &self.selected { Some(p) if p.is_dir() => p.clone(), Some(p) => p.parent().unwrap_or(&root).to_path_buf(), None => root.clone() };
+                    let dir = match &self.selected { Some(p) if rfs::is_dir(p) => p.clone(), Some(p) => p.parent().unwrap_or(&root).to_path_buf(), None => root.clone() };
                     self.modal = Some(Modal::Input { title: "New file name".into(), value: String::new(), kind: InputKind::NewFile(dir), focus: true });
                 }
             });
@@ -2114,8 +2145,11 @@ impl App {
             }
             stack.clear();
             walk(ws, &root, 0, &mut rows);
+            if let Some(e) = &ws.error {
+                ui.label(RichText::new(e).color(Color32::from_rgb(235, 110, 100)).size(12.0));
+            }
             if rows.is_empty() {
-                ui.weak("This folder is empty.");
+                ui.weak(if ws.indexing() && ws.is_remote() { "Loading…" } else { "This folder is empty." });
             }
             for (e, depth) in rows {
                 let selected = self.selected.as_ref() == Some(&e.path) || (self.selected.is_none() && active_path.as_ref() == Some(&e.path));
@@ -2350,9 +2384,9 @@ impl App {
                 d.text = re.replace_all(&d.text, rep.as_str()).into_owned();
                 let i = self.docs.iter().position(|d| d.path.as_ref() == Some(&p)).unwrap();
                 self.save(i, false);
-            } else if let Ok(t) = std::fs::read_to_string(&p) {
+            } else if let Ok(t) = rfs::read_to_string(&p) {
                 n += re.find_iter(&t).count();
-                let _ = std::fs::write(&p, re.replace_all(&t, rep.as_str()).as_ref());
+                let _ = rfs::write(&p, re.replace_all(&t, rep.as_str()).as_ref());
             }
         }
         self.notify(format!("Replaced {n} occurrences"));
@@ -3728,6 +3762,7 @@ impl App {
                 ("Run a command", Cmd::Palette),
                 ("Search everywhere", Cmd::FindInFiles),
                 ("Open a folder", Cmd::OpenFolder),
+                ("Connect to SSH host", Cmd::ConnectSsh),
                 ("New scratch file", Cmd::NewFile),
                 ("Change the colors", Cmd::PickTheme),
             ];
@@ -3853,7 +3888,7 @@ impl App {
                     });
                 }
                 Modal::ConfirmDelete(p) => {
-                    ui.label(format!("Delete \"{}\"{}? This cannot be undone.", p.file_name().unwrap_or_default().to_string_lossy(), if p.is_dir() { " and everything in it" } else { "" }));
+                    ui.label(format!("Delete \"{}\"{}? This cannot be undone.", p.file_name().unwrap_or_default().to_string_lossy(), if rfs::is_dir(p) { " and everything in it" } else { "" }));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Delete").clicked() { done = Some(true) }
@@ -3911,15 +3946,15 @@ impl App {
                 let res = match &kind {
                     InputKind::NewFile(dir) => {
                         let p = dir.join(&value);
-                        if p.exists() { Err(std::io::Error::other("A file with that name already exists")) } else {
-                            p.parent().map(std::fs::create_dir_all).transpose().and_then(|_| std::fs::write(&p, "")).map(|_| Some(p))
+                        if rfs::exists(&p) { Err(std::io::Error::other("A file with that name already exists")) } else {
+                            p.parent().map(rfs::create_dir_all).transpose().and_then(|_| rfs::write(&p, "")).map(|_| Some(p))
                         }
                     }
-                    InputKind::NewFolder(dir) => std::fs::create_dir_all(dir.join(&value)).map(|_| None),
+                    InputKind::NewFolder(dir) => rfs::create_dir_all(&dir.join(&value)).map(|_| None),
                     InputKind::Rename(p) => {
                         let to = p.with_file_name(&value);
-                        if to.exists() { Err(std::io::Error::other("That name is already taken")) } else {
-                            std::fs::rename(p, &to).map(|_| {
+                        if rfs::exists(&to) { Err(std::io::Error::other("That name is already taken")) } else {
+                            rfs::rename(p, &to).map(|_| {
                                 for d in &mut self.docs {
                                     if let Some(dp) = &d.path {
                                         if let Ok(rest) = dp.strip_prefix(p) {
@@ -3950,7 +3985,7 @@ impl App {
                 }
             }
             Modal::ConfirmDelete(p) => {
-                let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                let r = if rfs::is_dir(&p) { rfs::remove_dir_all(&p) } else { rfs::remove_file(&p) };
                 match r {
                     Ok(()) => {
                         let idxs: Vec<usize> = self.docs.iter().enumerate().filter(|(_, d)| d.path.as_ref().map(|dp| dp.starts_with(&p)).unwrap_or(false)).map(|(i, _)| i).collect();
@@ -3968,14 +4003,14 @@ impl App {
                 if let Some(root) = self.git.root.clone() {
                     let rel = p.strip_prefix(&root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
                     let untracked = self.git.status.as_ref().and_then(|s| s.changes.iter().find(|c| c.path == p)).map(|c| c.unstaged == Some(Kind::Untracked)).unwrap_or(false);
-                    let r = if untracked { std::fs::remove_file(&p).map(|_| String::new()).map_err(|e| e.to_string()) } else { git::git(&root, &["checkout", "--", &rel]) };
+                    let r = if untracked { rfs::remove_file(&p).map(|_| String::new()).map_err(|e| e.to_string()) } else { git::git(&root, &["checkout", "--", &rel]) };
                     match r {
                         Ok(_) => {
                             // Reload the open buffer from disk
                             if let Some(i) = self.docs.iter().position(|d| d.path.as_ref() == Some(&p)) {
                                 if untracked {
                                     self.close_doc(i, true);
-                                } else if let Ok(t) = std::fs::read_to_string(&p) {
+                                } else if let Ok(t) = rfs::read_to_string(&p) {
                                     self.docs[i].saved = Saved::of(&t);
                                     self.docs[i].text = t;
                                 }
@@ -4496,11 +4531,13 @@ impl eframe::App for App {
         self.check_format_timeout(&ctx);
 
         // Claude Code: follow the open folder, apply what the background process reported.
-        self.claude.set_folder(self.ws.as_ref().map(|w| w.root.clone()));
+        // (Claude Code runs locally, so it can't work in a remote folder.)
+        self.claude.set_folder(self.ws.as_ref().filter(|w| !w.is_remote()).map(|w| w.root.clone()));
         let claude_actions = self.claude.poll();
         self.claude_actions(claude_actions);
         self.devices.open = self.settings.show_devices;
-        let root = self.ws.as_ref().map(|w| w.root.clone());
+        // Simulators build and run locally, so a remote folder doesn't count as a project here.
+        let root = self.ws.as_ref().filter(|w| !w.is_remote()).map(|w| w.root.clone());
         let dev_actions = self.devices.poll(&ctx, root.as_deref());
         self.device_actions(dev_actions);
 
@@ -4526,6 +4563,14 @@ impl eframe::App for App {
                 ui.label(RichText::new("polyglot").size(15.0).family(egui::FontFamily::Name("bold".into())));
                 if let Some(ws) = &self.ws {
                     ui.label(RichText::new("/").weak());
+                    if let Some(host) = remote::host_of(&ws.root) {
+                        let r = ui.add(egui::Label::new(RichText::new(format!("ssh: {host}")).size(12.0).color(accent)).sense(Sense::click()))
+                            .on_hover_text("Remote folder over SSH (click to connect somewhere else)");
+                        if r.clicked() {
+                            self.pending_cmds.push(Cmd::ConnectSsh);
+                        }
+                        ui.label(RichText::new("/").weak());
+                    }
                     let r = ui.add(egui::Label::new(RichText::new(ws.name()).size(13.0)).sense(Sense::click())).on_hover_text(ws.root.display().to_string());
                     if r.clicked() {
                         self.pending_cmds.push(Cmd::OpenFolder);
@@ -4574,6 +4619,7 @@ impl eframe::App for App {
                         item(ui, "New File", Cmd::NewFile);
                         item(ui, "Open File…", Cmd::OpenFile);
                         item(ui, "Open Folder…", Cmd::OpenFolder);
+                        item(ui, "Connect to SSH Host…", Cmd::ConnectSsh);
                         item(ui, "Save", Cmd::Save);
                         item(ui, "Save As…", Cmd::SaveAs);
                         item(ui, "Save All", Cmd::SaveAll);
@@ -4777,6 +4823,16 @@ impl eframe::App for App {
         }
         self.forge_ui(&ctx, accent);
         self.modal_ui(&ctx);
+        if let Some(dlg) = &mut self.connect {
+            match dlg.ui(&ctx, accent, &self.settings.recent_remotes) {
+                remote_ui::Outcome::Open => {}
+                remote_ui::Outcome::Closed => self.connect = None,
+                remote_ui::Outcome::Connected(root) => {
+                    self.connect = None;
+                    self.open_folder(root);
+                }
+            }
+        }
 
         // Toast
         if let Some((msg, t0)) = &mut self.toast {
