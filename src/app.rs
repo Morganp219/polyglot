@@ -25,6 +25,10 @@ use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspac
 #[path = "forge_ui.rs"]
 mod forge_ui;
 use forge_ui::ForgeWindow;
+#[path = "settings_ui.rs"]
+mod settings_ui;
+use settings_ui::SettingsScreen;
+use crate::vim::{self, Vim};
 
 // ------------------------------------------------------------------ settings
 
@@ -48,6 +52,12 @@ pub struct Settings {
     pub minimap: bool,
     /// Language servers for completions, go to definition, hover and diagnostics.
     pub lsp: bool,
+    /// Vim keys in the editor (normal, insert and visual modes, `:` commands).
+    pub vim_mode: bool,
+    /// Line numbers counted from the cursor line (handy with Vim counts like `5j`).
+    pub relative_line_numbers: bool,
+    /// Shortcut overrides: command id -> shortcut ("Cmd+Shift+P"), "" for none.
+    pub keybindings: std::collections::BTreeMap<String, String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -67,6 +77,9 @@ impl Default for Settings {
             claude_path: None,
             minimap: true,
             lsp: true,
+            vim_mode: false,
+            relative_line_numbers: false,
+            keybindings: Default::default(),
         }
     }
 }
@@ -190,6 +203,7 @@ enum Cmd {
     BuildFeature,
     SplitRight, SplitDown, JoinGroups, FocusNextGroup, FocusGroup1, FocusGroup2, FocusGroup3, MoveToNextGroup, MoveToPrevGroup,
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
+    OpenSettings, OpenKeybindings, ToggleVim, ToggleRelativeNumbers,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -220,6 +234,10 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::MoveToNextGroup, "View: Move Editor into Next Group", sc(CMD_ALT, Key::ArrowRight)),
     (Cmd::MoveToPrevGroup, "View: Move Editor into Previous Group", sc(CMD_ALT, Key::ArrowLeft)),
     (Cmd::Palette, "Show All Commands", sc(CMD_SHIFT, Key::P)),
+    (Cmd::OpenSettings, "Preferences: Open Settings", sc(CMD, Key::Comma)),
+    (Cmd::OpenKeybindings, "Preferences: Keyboard Shortcuts", None),
+    (Cmd::ToggleVim, "Preferences: Toggle Vim Mode", None),
+    (Cmd::ToggleRelativeNumbers, "View: Toggle Relative Line Numbers", None),
     (Cmd::ClaudeAddSelection, "Claude Code: Add Selection to Prompt", sc(Modifiers { alt: true, ..Modifiers::COMMAND }, Key::K)),
     (Cmd::ToggleClaude, "Claude Code: Toggle Panel", sc(CMD, Key::Escape)),
     (Cmd::ClaudeNewChat, "Claude Code: New Conversation", None),
@@ -448,6 +466,15 @@ pub struct App {
     lsp: Lsp,
     completion: Option<Completion>,
     hover: HoverState,
+    /// Shortcuts in effect (defaults + the user's overrides), most specific first.
+    keymap: Vec<(Cmd, KeyboardShortcut)>,
+    /// The settings / keyboard shortcuts screen, when open.
+    settings_screen: Option<SettingsScreen>,
+    vim: Vim,
+    /// The editor view Vim last worked in (switching views leaves visual mode).
+    vim_view: Option<Id>,
+    /// Things Vim asked for this frame (save, close, fold, …), run after the editors are drawn.
+    vim_actions: Vec<vim::Action>,
 }
 
 /// The suggestion list under the cursor.
@@ -563,7 +590,13 @@ impl App {
             lsp: Lsp::new(cc.egui_ctx.clone()),
             completion: None,
             hover: HoverState::default(),
+            keymap: vec![],
+            settings_screen: None,
+            vim: Vim::new(),
+            vim_view: None,
+            vim_actions: vec![],
         };
+        app.rebuild_keymap();
         let folder = start.folder.clone().or_else(|| app.settings.last_folder.clone().filter(|p| p.is_dir())).or_else(|| std::env::current_dir().ok());
         if let Some(f) = &start.file {
             // Open the file first so the folder's README doesn't take the focus.
@@ -937,7 +970,15 @@ impl App {
                 }
             }
             Cmd::NextProblem => self.next_problem(ctx),
-            Cmd::ShowLanguages | Cmd::Shortcuts => self.open_palette(PalMode::Info { shortcuts: cmd == Cmd::Shortcuts }, ""),
+            Cmd::ShowLanguages => self.open_palette(PalMode::Info { shortcuts: false }, ""),
+            Cmd::OpenSettings => self.open_settings(false),
+            Cmd::OpenKeybindings | Cmd::Shortcuts => self.open_settings(true),
+            Cmd::ToggleVim => {
+                self.settings.vim_mode = !self.settings.vim_mode;
+                self.vim = Vim::new();
+                self.notify(if self.settings.vim_mode { "Vim mode on" } else { "Vim mode off" });
+            }
+            Cmd::ToggleRelativeNumbers => self.settings.relative_line_numbers = !self.settings.relative_line_numbers,
             Cmd::Find => {
                 let sel = self.selected_text(ctx);
                 let fb = self.find.get_or_insert_with(FindBar::default);
@@ -1592,10 +1633,22 @@ impl App {
         // While the terminal has the keyboard, keys belong to the shell: only the palette, the
         // terminal's own shortcuts and (on macOS) Cmd shortcuts still reach the editor.
         let in_term = self.term.open && self.term.focused;
+        // The settings screen takes keys while it's open (and all of them while recording a shortcut).
+        if let Some(sc) = &self.settings_screen {
+            if sc.recording.is_some() {
+                return;
+            }
+        }
+        let settings_open = self.settings_screen.is_some();
+        let fold_rebound = ["Fold", "Unfold"].iter().any(|k| self.settings.keybindings.contains_key(*k));
         let mut fired = None;
         ctx.input_mut(|i| {
-            for (cmd, _, shortcut) in COMMANDS {
-                if let Some(s) = shortcut {
+            for (cmd, shortcut) in &self.keymap {
+                {
+                    let s = shortcut;
+                    if settings_open && !matches!(cmd, Cmd::OpenSettings | Cmd::OpenKeybindings | Cmd::Quit) {
+                        continue;
+                    }
                     if palette_open && !matches!(cmd, Cmd::Palette | Cmd::QuickOpen) {
                         continue;
                     }
@@ -1611,7 +1664,7 @@ impl App {
             }
             // Tab / Shift+Tab with a multi-line selection indent the block (handled before the TextEdit sees it).
             // With Shift held, [ and ] arrive as { and } on most layouts.
-            if fired.is_none() && FOLD_MODS.shift && !palette_open {
+            if fired.is_none() && FOLD_MODS.shift && !palette_open && !settings_open && !fold_rebound {
                 if i.consume_key(FOLD_MODS, Key::OpenCurlyBracket) {
                     fired = Some(Cmd::Fold);
                 } else if i.consume_key(FOLD_MODS, Key::CloseCurlyBracket) {
@@ -1681,9 +1734,9 @@ impl App {
                 }
             }
             PalMode::Commands => {
-                for (cmd, label, shortcut) in COMMANDS {
+                for (cmd, label, _) in COMMANDS {
                     if let Some((score, m)) = fuzzy(&q, label) {
-                        let hint = shortcut.map(|s| ctx.format_shortcut(&s)).unwrap_or_default();
+                        let hint = self.keymap.iter().find(|k| k.0 == *cmd).map(|k| ctx.format_shortcut(&k.1)).unwrap_or_default();
                         items.push((score, item(label.to_string(), String::new(), hint, m, PalAction::Run(*cmd))));
                     }
                 }
@@ -1745,8 +1798,9 @@ impl App {
             }
             PalMode::Info { shortcuts } => {
                 if *shortcuts {
-                    for (cmd, label, shortcut) in COMMANDS {
-                        if let (Some(s), Some((score, m))) = (shortcut, fuzzy(&q, label)) {
+                    for (cmd, label, _) in COMMANDS {
+                        let shortcut = self.keymap.iter().find(|k| k.0 == *cmd).map(|k| k.1);
+                        if let (Some(s), Some((score, m))) = (&shortcut, fuzzy(&q, label)) {
                             items.push((score, item(label.to_string(), String::new(), ctx.format_shortcut(s), m, PalAction::Run(*cmd))));
                         }
                     }
@@ -2366,7 +2420,7 @@ impl App {
                         if icons::small(ui, Icon::SplitDown, "Split Down").clicked() {
                             actions.push(GroupAction::Split(gid, Edge::Bottom));
                         }
-                        let kb = COMMANDS.iter().find(|c| c.0 == Cmd::SplitRight).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                        let kb = self.shortcut_text(ui.ctx(), Cmd::SplitRight);
                         if icons::small(ui, Icon::SplitRight, &format!("Split Right ({kb})")).clicked() {
                             actions.push(GroupAction::Split(gid, Edge::Right));
                         }
@@ -2648,6 +2702,85 @@ impl App {
         let row_h = (ui.fonts_mut(|f| f.row_height(&font)) * ppp).round() / ppp;
         let line_count = d.text.split('\n').count();
 
+        // ---- Vim: keys go to the Vim engine before the text widget sees them.
+        let mut vim_moved = false;
+        let vim_on = settings.vim_mode && is_focused && self.palette.is_none() && self.modal.is_none() && self.settings_screen.is_none() && ui.memory(|m| m.has_focus(view));
+        if vim_on {
+            if self.vim_view != Some(view) {
+                self.vim.reset();
+                self.vim_view = Some(view);
+            }
+            let completing = self.completion.as_ref().is_some_and(|c| c.doc == view && !c.shown.is_empty());
+            let raw_sel = egui::text_edit::TextEditState::load(ui.ctx(), view)
+                .and_then(|s| s.cursor.char_range())
+                .map(|r| (r.secondary.index.0, r.primary.index.0))
+                .unwrap_or((0, 0));
+            let page = ((ui.available_height() / row_h) as usize).max(4);
+            let env = vim::Env { indent: &unit, page };
+            let mut buf: Option<vim::Buf> = None;
+            let mut undo = 0i32;
+            let vim_state = &mut self.vim;
+            let vim_out = &mut self.vim_actions;
+            let text = &d.text;
+            ui.input_mut(|inp| {
+                inp.events.retain(|ev| {
+                    let insert = vim_state.mode == vim::Mode::Insert && vim_state.cmdline.is_none();
+                    let keys: Vec<vim::VKey> = match ev {
+                        egui::Event::Text(t) if !insert => t.chars().map(vim::VKey::Char).collect(),
+                        egui::Event::Key { key, pressed: true, modifiers, .. } => match vim_key(*key, *modifiers, insert, completing) {
+                            Some(k) => vec![k],
+                            None => return true,
+                        },
+                        _ => return true,
+                    };
+                    let b = buf.get_or_insert_with(|| vim::Buf::new(text.clone(), raw_sel));
+                    for k in keys {
+                        for a in vim_state.key(k, b, &env) {
+                            match a {
+                                vim::Action::Undo => undo -= 1,
+                                vim::Action::Redo => undo += 1,
+                                a => vim_out.push(a),
+                            }
+                        }
+                    }
+                    false
+                });
+            });
+            if let Some(b) = buf {
+                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), view).unwrap_or_default();
+                let new_range = CCursorRange::two(CCursor::new(b.sel.0), CCursor::new(b.sel.1));
+                if b.changed && b.text != d.text {
+                    // Separate undo steps for each Vim change, so `u` undoes one `dd` at a time.
+                    let old_range = st.cursor.char_range().unwrap_or_default();
+                    let mut u = st.undoer();
+                    u.add_undo(&(old_range, d.text.clone()));
+                    u.add_undo(&(new_range, b.text.clone()));
+                    st.set_undoer(u);
+                    let old_lines = line_count;
+                    d.text = b.text;
+                    d.last_edit = ui.input(|i| i.time);
+                    let new_lines = d.text.split('\n').count();
+                    if new_lines != old_lines {
+                        d.folds.shift(cursor_line.saturating_sub(1), new_lines);
+                    }
+                }
+                st.cursor.set_char_range(Some(new_range));
+                st.store(ui.ctx(), view);
+                vim_moved = true;
+            }
+            // u / Ctrl+R go through the text widget's own undo history.
+            for _ in 0..undo.unsigned_abs() {
+                let modifiers = if undo < 0 { Modifiers::COMMAND } else { Modifiers::COMMAND | Modifiers::SHIFT };
+                ui.input_mut(|i| i.events.push(egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers }));
+                vim_moved = true;
+            }
+            if !self.vim_actions.is_empty() || vim_moved {
+                ui.ctx().request_repaint();
+            }
+        }
+        let vim_block = settings.vim_mode && self.vim.mode != vim::Mode::Insert;
+        let line_count = d.text.split('\n').count();
+
         // Apply a pending selection (go to line, search result, edit command)
         let mut scroll_to = None;
         // Only the focused pane follows jumps; other views of the same file keep their place.
@@ -2845,7 +2978,8 @@ impl App {
                             None if ln + 1 == cursor_line => accent,
                             None => gutter_fg.gamma_multiply(0.8),
                         };
-                        ui.painter().text(egui::pos2(gutter_rect.right() - 30.0, y), egui::Align2::RIGHT_TOP, (ln + 1).to_string(), font.clone(), color);
+                        let number = if settings.relative_line_numbers && ln + 1 != cursor_line { (ln + 1).abs_diff(cursor_line) } else { ln + 1 };
+                        ui.painter().text(egui::pos2(gutter_rect.right() - 30.0, y), egui::Align2::RIGHT_TOP, number.to_string(), font.clone(), color);
                         if let Some(r) = d.folds.range_at(ln) {
                             let folded = d.folds.folded.contains(&r.start);
                             if folded || show_chevrons {
@@ -2895,16 +3029,28 @@ impl App {
                     hide_folded_lines(&mut job, &hidden);
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                TextEdit::multiline(&mut d.text)
+                if vim_block {
+                    // Vim's normal and visual modes draw a block cursor instead.
+                    ui.visuals_mut().text_cursor.stroke.color = Color32::TRANSPARENT;
+                }
+                let o = TextEdit::multiline(&mut d.text)
                     .id(view)
                     .code_editor()
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::symmetric(0, 2))
                     .desired_width(if wrap { ui.available_width() } else { f32::INFINITY })
                     .desired_rows(1)
-                    .lock_focus(true)
+                    // In Vim mode Esc belongs to Vim instead of taking the focus away.
+                    .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: settings.vim_mode })
                     .layouter(&mut layouter)
-                    .show(ui)
+                    .show(ui);
+                if vim_moved {
+                    if let Some(r) = o.cursor_range {
+                        let at = o.galley.pos_from_cursor(r.primary).translate(o.galley_pos.to_vec2());
+                        ui.scroll_to_rect(at.expand2(Vec2::new(char_w * 4.0, row_h * 2.0)), None);
+                    }
+                }
+                o
             })
             .inner
         })).inner;
@@ -3052,6 +3198,15 @@ impl App {
         let gpos = te.galley_pos;
         let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         let painter = ui.painter_at(viewport);
+        // Vim's block cursor
+        if vim_block && is_focused && te.response.has_focus() {
+            if let Some(c) = te.cursor_range.and_then(|r| self.vim.block_cursor(r.primary.index.0)) {
+                let at = galley.pos_from_cursor(CCursor::new(c)).translate(gpos.to_vec2());
+                let w = d.text.chars().nth(c).filter(|ch| *ch != '\n').map(|ch| ui.fonts_mut(|f| f.glyph_width(&font, ch))).unwrap_or(char_w).max(char_w * 0.6);
+                let r = egui::Rect::from_min_size(at.min, Vec2::new(w, at.height().max(row_h * 0.9)));
+                painter.rect_filled(r, 1.5, accent.gamma_multiply(0.55));
+            }
+        }
         // Squiggles under problems (hints stay quiet, they show on hover)
         let diags: Vec<lsp::Diag> = path.as_ref().and_then(|p| self.lsp.diags.get(p)).cloned().unwrap_or_default();
         let enc = path.as_ref().map(|p| self.lsp.encoding(p)).unwrap_or(lsp::Enc::Utf16);
@@ -3332,7 +3487,7 @@ impl App {
                 ("Change the colors", Cmd::PickTheme),
             ];
             for (label, cmd) in rows {
-                let s = COMMANDS.iter().find(|c| c.0 == cmd).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                let s = self.shortcut_text(ui.ctx(), cmd);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(300.0, 34.0), Sense::click());
                 let vis = ui.visuals();
                 let bg = if resp.hovered() { accent.gamma_multiply(0.16) } else { vis.faint_bg_color };
@@ -3365,9 +3520,13 @@ impl App {
             ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, text, font, fg);
             resp.on_hover_text(tip).clicked()
         };
+        let vim_line = if self.settings.vim_mode && is_focused { self.vim.cmdline.clone() } else { None };
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if let (Some(i), Some(ws)) = (active, &self.ws) {
+            if let Some((prompt, text)) = &vim_line {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("{prompt}{text}▏")).monospace().size(12.5).color(accent));
+            } else if let (Some(i), Some(ws)) = (active, &self.ws) {
                 if let Some(p) = &self.docs[i].path {
                     ui.add_space(6.0);
                     ui.label(RichText::new(ws.rel(p).replace('/', "  /  ")).size(11.5).weak());
@@ -3378,6 +3537,18 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
+                if self.settings.vim_mode && active.is_some() {
+                    let (mode, pending) = if is_focused { (self.vim.mode, self.vim.pending()) } else { (vim::Mode::Normal, String::new()) };
+                    let text = if pending.is_empty() { mode.label().to_string() } else { format!("{}  {pending}", mode.label()) };
+                    let color = match mode {
+                        vim::Mode::Normal => accent,
+                        vim::Mode::Insert => Color32::from_rgb(120, 200, 130),
+                        _ => Color32::from_rgb(230, 160, 80),
+                    };
+                    if chip(ui, text, Some(color), "Vim mode (click for settings)") {
+                        self.pending_cmds.push(Cmd::OpenSettings);
+                    }
+                }
                 if let Some(i) = active {
                     let d = &self.docs[i];
                     let (syntax, crlf, cur) = (d.syntax.clone(), d.line_ending_crlf, cursor);
@@ -3798,6 +3969,44 @@ fn hide_folded_lines(job: &mut egui::text::LayoutJob, hidden: &[(usize, usize)])
     job.sections = out;
 }
 
+/// The Vim key for a key press, or None to leave it to the text widget (and the app's shortcuts).
+/// Insert mode only takes Esc; printable keys arrive as text events.
+fn vim_key(key: Key, m: Modifiers, insert: bool, completing: bool) -> Option<vim::VKey> {
+    use vim::VKey;
+    if m.mac_cmd || (m.command && cfg!(target_os = "macos")) {
+        return None;
+    }
+    if m.ctrl {
+        return match key {
+            Key::OpenBracket => Some(VKey::Esc),
+            Key::R | Key::D | Key::U | Key::F | Key::B | Key::A | Key::X if !insert => Some(VKey::Ctrl(key.name().chars().next()?.to_ascii_lowercase())),
+            _ => None,
+        };
+    }
+    if insert {
+        return (key == Key::Escape && !m.alt && !completing).then_some(VKey::Esc);
+    }
+    if m.alt || (m.shift && !matches!(key, Key::Enter | Key::Escape)) {
+        return None;
+    }
+    Some(match key {
+        Key::Escape => VKey::Esc,
+        Key::Enter => VKey::Enter,
+        Key::Backspace => VKey::Backspace,
+        Key::Delete => VKey::Delete,
+        Key::Tab => VKey::Tab,
+        Key::ArrowLeft => VKey::Left,
+        Key::ArrowRight => VKey::Right,
+        Key::ArrowUp => VKey::Up,
+        Key::ArrowDown => VKey::Down,
+        Key::Home => VKey::Home,
+        Key::End => VKey::End,
+        Key::PageUp => VKey::PageUp,
+        Key::PageDown => VKey::PageDown,
+        _ => return None,
+    })
+}
+
 fn is_dark(t: &syntect::highlighting::Theme) -> bool {
     t.settings.background.map(|c| (0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32) < 128.0).unwrap_or(true)
 }
@@ -3915,10 +4124,11 @@ impl eframe::App for App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let r = icons::button(ui, Icon::Menu, 30.0, false, "Menu");
+                    let keymap = self.keymap.clone();
                     egui::Popup::menu(&r).show(|ui| {
                         ui.set_min_width(230.0);
                         let mut item = |ui: &mut Ui, label: &str, cmd: Cmd| {
-                            let s = COMMANDS.iter().find(|c| c.0 == cmd).and_then(|c| c.2).map(|s| ui.ctx().format_shortcut(&s)).unwrap_or_default();
+                            let s = keymap.iter().find(|c| c.0 == cmd).map(|c| ui.ctx().format_shortcut(&c.1)).unwrap_or_default();
                             if ui.add(egui::Button::new(label).shortcut_text(s).frame(false)).clicked() {
                                 self.pending_cmds.push(cmd);
                                 ui.close();
@@ -3950,11 +4160,16 @@ impl eframe::App for App {
                         ui.separator();
                         item(ui, "Build a Feature…", Cmd::BuildFeature);
                         item(ui, "All Commands…", Cmd::Palette);
-                        item(ui, "Keyboard Shortcuts", Cmd::Shortcuts);
+                        item(ui, "Settings", Cmd::OpenSettings);
+                        item(ui, "Keyboard Shortcuts", Cmd::OpenKeybindings);
                         item(ui, "Supported Languages", Cmd::ShowLanguages);
                         ui.separator();
                         item(ui, "Quit", Cmd::Quit);
                     });
+                    let kb = self.shortcut_text(ui.ctx(), Cmd::OpenSettings);
+                    if icons::button(ui, Icon::Gear, 30.0, self.settings_screen.is_some(), &format!("Settings ({kb})")).clicked() {
+                        self.pending_cmds.push(Cmd::OpenSettings);
+                    }
                     let busy = self.forge.busy();
                     if icons::button(ui, Icon::Sparkle, 30.0, self.forge.open || busy, if busy { "Building a feature…" } else { "Build a feature" }).clicked() {
                         self.pending_cmds.push(Cmd::BuildFeature);
@@ -4102,9 +4317,11 @@ impl eframe::App for App {
         });
         self.apply_group_actions(actions, &ctx);
 
+        self.run_vim_actions(&ctx);
         if self.palette.is_some() {
             self.palette_ui(&ctx);
         }
+        self.settings_screen_ui(&ctx, accent);
         self.forge_ui(&ctx, accent);
         self.modal_ui(&ctx);
 

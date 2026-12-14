@@ -21,6 +21,8 @@ mod minimap;
 mod terminal;
 mod lsp;
 mod workspace;
+mod vim;
+mod keymap;
 
 use std::path::PathBuf;
 
