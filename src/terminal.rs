@@ -48,10 +48,23 @@ impl Session {
         let pty = native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|e| e.to_string())?;
-        let mut cmd = CommandBuilder::new_default_prog();
-        if let Some(dir) = cwd.filter(|d| d.is_dir()) {
-            cmd.cwd(dir);
-        }
+        let mut cmd = match cwd.and_then(crate::remote::split) {
+            // A remote folder: a login shell on the server, in that folder, over the shared SSH connection.
+            // If the server needs a password again, ssh asks for it right in the terminal.
+            Some((host, dir)) => {
+                let mut c = CommandBuilder::new("ssh");
+                c.args(crate::remote::ssh_args(&host, true));
+                c.arg(format!("cd {} 2>/dev/null; exec \"$SHELL\" -l", crate::remote::quote(&dir)));
+                c
+            }
+            None => {
+                let mut c = CommandBuilder::new_default_prog();
+                if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+                    c.cwd(dir);
+                }
+                c
+            }
+        };
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Polyglot");
@@ -85,7 +98,7 @@ impl Session {
         }
         Ok(Self {
             id,
-            shell: shell_name(),
+            shell: cwd.and_then(crate::remote::host_of).map(|h| format!("ssh {h}")).unwrap_or_else(shell_name),
             parser,
             writer,
             master: pty.master,
