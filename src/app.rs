@@ -17,6 +17,7 @@ use crate::icons::{self, Icon};
 use crate::split::{self, Edge, GroupId};
 use crate::highlight::{to_color, DocHighlight, Highlighting};
 use crate::syntax_tree::{self, FoldRange, FoldWorker, Lang};
+use crate::outline::{self, Symbol};
 use crate::terminal::{PanelAction, Terminal};
 use crate::git::{self, Kind, LineMark};
 use crate::lsp::{self, Lsp};
@@ -25,6 +26,9 @@ use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspac
 #[path = "forge_ui.rs"]
 mod forge_ui;
 use forge_ui::ForgeWindow;
+#[path = "outline_ui.rs"]
+mod outline_ui;
+use outline_ui::OutlinePanel;
 
 // ------------------------------------------------------------------ settings
 
@@ -52,6 +56,8 @@ pub struct Settings {
     pub lsp: bool,
     /// Format the file with its language server when saving (File: Save).
     pub format_on_save: bool,
+    /// The file > class > function bar above the editor.
+    pub breadcrumbs: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -73,6 +79,7 @@ impl Default for Settings {
             minimap: true,
             lsp: true,
             format_on_save: true,
+            breadcrumbs: true,
         }
     }
 }
@@ -103,6 +110,17 @@ pub struct Doc {
     /// Expand/shrink selection history: selections to go back to, and the last expanded one.
     sel_stack: Vec<(usize, usize)>,
     sel_last: Option<(usize, usize)>,
+    outline: DocOutline,
+}
+
+/// Symbols of a document for breadcrumbs, the outline and Go to Symbol.
+#[derive(Default)]
+struct DocOutline {
+    symbols: Vec<Symbol>,
+    /// Line count the symbols were last shifted for.
+    lines: usize,
+    /// Text hash of the last language server request (files without a grammar).
+    lsp_key: u64,
 }
 
 /// Code folding state of a document.
@@ -198,6 +216,7 @@ enum Cmd {
     SplitRight, SplitDown, JoinGroups, FocusNextGroup, FocusGroup1, FocusGroup2, FocusGroup3, MoveToNextGroup, MoveToPrevGroup,
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
     FormatDocument, ToggleFormatOnSave, RenameSymbol,
+    GotoSymbol, ShowOutline, ToggleBreadcrumbs,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -228,6 +247,7 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::MoveToNextGroup, "View: Move Editor into Next Group", sc(CMD_ALT, Key::ArrowRight)),
     (Cmd::MoveToPrevGroup, "View: Move Editor into Previous Group", sc(CMD_ALT, Key::ArrowLeft)),
     (Cmd::Palette, "Show All Commands", sc(CMD_SHIFT, Key::P)),
+    (Cmd::GotoSymbol, "Go to Symbol in Editor…", sc(CMD_SHIFT, Key::O)),
     (Cmd::ClaudeAddSelection, "Claude Code: Add Selection to Prompt", sc(Modifiers { alt: true, ..Modifiers::COMMAND }, Key::K)),
     (Cmd::ToggleClaude, "Claude Code: Toggle Panel", sc(CMD, Key::Escape)),
     (Cmd::ClaudeNewChat, "Claude Code: New Conversation", None),
@@ -263,6 +283,8 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::FocusGroup2, "View: Focus Second Editor Group", sc(CMD, Key::Num2)),
     (Cmd::FocusGroup3, "View: Focus Third Editor Group", sc(CMD, Key::Num3)),
     (Cmd::ToggleMinimap, "View: Toggle Minimap", None),
+    (Cmd::ToggleBreadcrumbs, "View: Toggle Breadcrumbs", None),
+    (Cmd::ShowOutline, "View: Show Outline", None),
     (Cmd::NewFile, "File: New Untitled File", sc(CMD, Key::N)),
     (Cmd::OpenFolder, "File: Open Folder…", sc(CMD, Key::O)),
     (Cmd::OpenFile, "File: Open File…", None),
@@ -321,6 +343,7 @@ enum PalMode {
     TabSize,
     Info { shortcuts: bool },
     Servers,
+    Symbols,
 }
 
 #[derive(Clone)]
@@ -331,6 +354,8 @@ enum PalAction {
     Language(String),
     Line(usize, usize),
     TabSize(usize),
+    /// 0-based line and char column of a symbol's name.
+    Symbol(usize, usize),
     None,
 }
 
@@ -378,6 +403,7 @@ enum SideView {
     Explorer,
     Search,
     Git,
+    Outline,
 }
 
 #[derive(Default)]
@@ -466,6 +492,7 @@ pub struct App {
     formatting: Option<PendingFormat>,
     /// The rename box (F2).
     rename: Option<RenameBox>,
+    outline: OutlinePanel,
 }
 
 /// Formatting waits for the language server; saving waits for formatting, but not forever.
@@ -603,6 +630,7 @@ impl App {
             devices: crate::devices::Devices::default(),
             term: Terminal::default(),
             git: GitPanel::default(),
+            outline: OutlinePanel::default(),
             forge: ForgeWindow::default(),
             folding: FoldWorker::default(),
             lsp: Lsp::new(cc.egui_ctx.clone()),
@@ -700,6 +728,7 @@ impl App {
             folds: Folds::default(),
             sel_stack: vec![],
             sel_last: None,
+            outline: DocOutline::default(),
         };
         self.next_id += 1;
         self.docs.push(doc);
@@ -731,6 +760,7 @@ impl App {
             folds: Folds::default(),
             sel_stack: vec![],
             sel_last: None,
+            outline: DocOutline::default(),
         });
         self.next_id += 1;
         self.set_active(Some(self.docs.len() - 1));
@@ -1049,6 +1079,12 @@ impl App {
             Cmd::ZoomReset => self.settings.font_size = 14.0,
             Cmd::ToggleWrap => self.settings.word_wrap = !self.settings.word_wrap,
             Cmd::ToggleMinimap => self.settings.minimap = !self.settings.minimap,
+            Cmd::ToggleBreadcrumbs => self.settings.breadcrumbs = !self.settings.breadcrumbs,
+            Cmd::GotoSymbol => self.open_palette(PalMode::Symbols, ""),
+            Cmd::ShowOutline => {
+                self.settings.show_sidebar = true;
+                self.side = SideView::Outline;
+            }
             Cmd::ToggleAutoSave => {
                 self.settings.auto_save = !self.settings.auto_save;
                 self.notify(if self.settings.auto_save { "Auto Save on" } else { "Auto Save off" });
@@ -1282,6 +1318,11 @@ impl App {
                     d.folds.pending = 0;
                 }
                 if hash_text(&d.text) == r.key {
+                    // Files without a grammar keep what the language server sent.
+                    if !r.symbols.is_empty() || outline::has_local_symbols(Lang::detect(d.path.as_deref(), &d.syntax), d.path.as_deref(), &d.syntax) {
+                        d.outline.symbols = r.symbols;
+                        d.outline.lines = d.text.split('\n').count();
+                    }
                     let f = &mut d.folds;
                     f.ranges = r.ranges;
                     f.key = r.key;
@@ -1300,6 +1341,14 @@ impl App {
         for i in shown {
         let Some(d) = self.docs.get_mut(i) else { continue };
         let key = hash_text(&d.text);
+        // No grammar for this file: ask the language server for the outline instead.
+        if self.settings.lsp && d.outline.lsp_key != key && now - d.last_edit > 0.4 {
+            if let Some(p) = d.path.as_deref() {
+                if !outline::has_local_symbols(Lang::detect(Some(p), &d.syntax), Some(p), &d.syntax) && self.lsp.attached(p) && self.lsp.document_symbols(p, key) {
+                    d.outline.lsp_key = key;
+                }
+            }
+        }
         if key != d.folds.key && d.folds.pending != key {
             if now - d.last_edit < 0.15 && d.folds.key != 0 {
                 ctx.request_repaint_after(std::time::Duration::from_millis(160));
@@ -1307,7 +1356,7 @@ impl App {
             }
             d.folds.pending = key;
             let lang = Lang::detect(d.path.as_deref(), &d.syntax);
-            self.folding.submit(syntax_tree::FoldJob { doc: d.id.value(), key, lang, text: d.text.clone(), tab_size: tab }, ctx);
+            self.folding.submit(syntax_tree::FoldJob { doc: d.id.value(), key, lang, text: d.text.clone(), tab_size: tab, path: d.path.clone(), syntax: d.syntax.clone() }, ctx);
         }
         }
     }
@@ -1723,6 +1772,11 @@ impl App {
             p.query = p.query[1..].to_string();
             p.last_query = None;
         }
+        if p.mode == PalMode::Files && p.query.starts_with('@') {
+            p.mode = PalMode::Symbols;
+            p.query = p.query[1..].to_string();
+            p.last_query = None;
+        }
         if p.mode == PalMode::Files && p.query.starts_with(':') {
             p.mode = PalMode::GotoLine;
             p.query = p.query[1..].to_string();
@@ -1798,6 +1852,24 @@ impl App {
                     match (parts.next().flatten(), parts.next().flatten()) {
                         (Some(l), c) => items.push((0, item(format!("Go to line {}{}", l.min(total), c.map(|c| format!(", column {c}")).unwrap_or_default()), String::new(), String::new(), vec![], PalAction::Line(l.min(total).max(1), c.unwrap_or(1))))),
                         _ => items.push((0, item(format!("Current line: {}. Type a line number between 1 and {total}.", self.layout.focused().cursor.0), String::new(), String::new(), vec![], PalAction::None))),
+                    }
+                }
+            }
+            PalMode::Symbols => {
+                if let Some(i) = self.layout.focused().active {
+                    let syms = &self.docs[i].outline.symbols;
+                    let cur = outline::chain_at(syms, self.layout.focused().cursor.0.saturating_sub(1)).last().copied();
+                    for (k, s) in syms.iter().enumerate() {
+                        if let Some((score, m)) = fuzzy(&q, &s.name) {
+                            let indent = if q.is_empty() { "  ".repeat(s.depth as usize) } else { String::new() };
+                            let shift = indent.chars().count();
+                            let detail = if q.is_empty() { String::new() } else { outline::container_path(syms, k) };
+                            let hint = if Some(k) == cur && q.is_empty() { "current".to_string() } else { format!("{}  {}", s.kind.badge(), s.kind.label()) };
+                            items.push((score, item(format!("{indent}{}", s.name), detail, hint, m.into_iter().map(|x| x + shift).collect(), PalAction::Symbol(s.line, s.col))));
+                        }
+                    }
+                    if items.is_empty() && q.is_empty() {
+                        items.push((0, item("No symbols found in this file".into(), String::new(), String::new(), vec![], PalAction::None)));
                     }
                 }
             }
@@ -1888,7 +1960,7 @@ impl App {
         let screen = ctx.content_rect();
         let width = (screen.width() - 40.0).min(640.0);
         let placeholder = match p.mode {
-            PalMode::Files => "Search files by name (type > for commands, : for a line)",
+            PalMode::Files => "Search files by name (type > for commands, @ for symbols, : for a line)",
             PalMode::Commands => "Type the name of a command to run",
             PalMode::Themes { .. } => "Select Color Theme (Up/Down to preview)",
             PalMode::Languages => "Select Language Mode",
@@ -1897,6 +1969,7 @@ impl App {
             PalMode::Info { shortcuts: true } => "Keyboard shortcuts (type to filter)",
             PalMode::Info { shortcuts: false } => "Languages with syntax highlighting (type to filter)",
             PalMode::Servers => "Language servers found on this computer (type to filter)",
+            PalMode::Symbols => "Go to a symbol in this file",
         };
         let mut clicked_outside = false;
         let resp = egui::Area::new(Id::new("palette"))
@@ -1905,7 +1978,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(6.0).show(ui, |ui| {
                     ui.set_width(width);
-                    let prefix = match p.mode { PalMode::Commands => ">", PalMode::GotoLine => ":", _ => "" };
+                    let prefix = match p.mode { PalMode::Commands => ">", PalMode::GotoLine => ":", PalMode::Symbols => "@", _ => "" };
                     ui.horizontal(|ui| {
                         if !prefix.is_empty() {
                             ui.label(RichText::new(prefix).monospace().strong());
@@ -1916,7 +1989,7 @@ impl App {
                             p.focus = false;
                         }
                         // Backspace on an empty command query goes back to file search
-                        if p.query.is_empty() && p.mode == PalMode::Commands && ui.input(|i| i.key_pressed(Key::Backspace)) {
+                        if p.query.is_empty() && matches!(p.mode, PalMode::Commands | PalMode::Symbols) && ui.input(|i| i.key_pressed(Key::Backspace)) {
                             p.mode = PalMode::Files;
                             p.last_query = None;
                         }
@@ -2015,6 +2088,11 @@ impl App {
                     }
                 }
                 Some(PalAction::TabSize(n)) => self.settings.tab_size = n,
+                Some(PalAction::Symbol(l, c)) => {
+                    if let Some(i) = self.active() {
+                        self.goto_line_col(i, l, c);
+                    }
+                }
                 Some(PalAction::None) | None => {
                     if mode == PalMode::GotoLine {
                         self.palette = None;
@@ -2458,6 +2536,10 @@ impl App {
                 });
                 tab_bar = Some(r.response.rect);
                 ui.add_space(4.0);
+            }
+            if self.settings.breadcrumbs && self.layout.group(gid).and_then(|g| g.active).is_some() {
+                self.breadcrumbs_ui(ui, gid, accent, actions);
+                ui.add_space(2.0);
             }
             if focused && self.find.is_some() {
                 self.find_bar_ui(ui);
@@ -3014,7 +3096,12 @@ impl App {
             d.last_edit = ui.input(|i| i.time);
             // Keep folds on their lines when lines come and go.
             let new_line = te.cursor_range.map(|r| edit_ops::line_col(&d.text, r.primary.index.0).0).unwrap_or(cursor_line);
-            d.folds.shift(cursor_line.min(new_line).saturating_sub(1), d.text.split('\n').count());
+            let lines_now = d.text.split('\n').count();
+            d.folds.shift(cursor_line.min(new_line).saturating_sub(1), lines_now);
+            if d.outline.lines != 0 && d.outline.lines != lines_now {
+                outline::shift(&mut d.outline.symbols, cursor_line.min(new_line).saturating_sub(1), lines_now as isize - d.outline.lines as isize);
+            }
+            d.outline.lines = lines_now;
             // Auto-indent after Enter
             if let Some(r) = te.cursor_range {
                 let c = r.primary.index.0;
@@ -3455,6 +3542,21 @@ impl App {
                 rb.focus = true;
             }
             lsp::Event::Rename { name, changes, enc } => self.apply_rename(&name, changes, enc, ctx),
+            lsp::Event::Symbols { path, key, mut symbols, enc } => {
+                let Some(d) = self.docs.iter_mut().find(|d| d.path.as_deref() == Some(path.as_path())) else { return };
+                // Files with a grammar use Tree-sitter's symbols (fresher, no server round trip).
+                if outline::has_local_symbols(Lang::detect(d.path.as_deref(), &d.syntax), d.path.as_deref(), &d.syntax) || hash_text(&d.text) != key {
+                    return;
+                }
+                let idx = lsp::LineIndex::new(&d.text);
+                for s in &mut symbols {
+                    let start = idx.to_char(&d.text, lsp::Pos { line: s.line as u32, character: 0 }, enc);
+                    let at = idx.to_char(&d.text, lsp::Pos { line: s.line as u32, character: s.col as u32 }, enc);
+                    s.col = at.saturating_sub(start);
+                }
+                d.outline.symbols = symbols;
+                d.outline.lines = d.text.split('\n').count();
+            }
             lsp::Event::Message(m) => self.notify(m),
         }
     }
@@ -4234,6 +4336,7 @@ impl eframe::App for App {
                         ui.separator();
                         item(ui, "Find", Cmd::Find);
                         item(ui, "Go to Line…", Cmd::GotoLine);
+                        item(ui, "Go to Symbol…", Cmd::GotoSymbol);
                         item(ui, "Toggle Comment", Cmd::ToggleComment);
                         ui.separator();
                         item(ui, "Terminal", Cmd::ToggleTerminal);
@@ -4246,6 +4349,8 @@ impl eframe::App for App {
                         item(ui, "Language Mode…", Cmd::PickLanguage);
                         item(ui, "Word Wrap", Cmd::ToggleWrap);
                         item(ui, "Minimap", Cmd::ToggleMinimap);
+                        item(ui, "Breadcrumbs", Cmd::ToggleBreadcrumbs);
+                        item(ui, "Outline", Cmd::ShowOutline);
                         item(ui, "Auto Save", Cmd::ToggleAutoSave);
                         item(ui, "Zoom In", Cmd::ZoomIn);
                         item(ui, "Zoom Out", Cmd::ZoomOut);
@@ -4310,10 +4415,10 @@ impl eframe::App for App {
                         // Segmented switch
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let w = ((ui.available_width() - 8.0) / 3.0).floor();
+                            let w = ((ui.available_width() - 12.0) / 4.0).floor();
                             let n = self.git.status.as_ref().map(|s| s.changes.len()).unwrap_or(0);
                             let git_label = if n > 0 { format!("Git · {n}") } else { "Git".to_string() };
-                            for (label, view) in [("Files".to_string(), SideView::Explorer), ("Search".to_string(), SideView::Search), (git_label, SideView::Git)] {
+                            for (label, view) in [("Files".to_string(), SideView::Explorer), ("Search".to_string(), SideView::Search), (git_label, SideView::Git), ("Outline".to_string(), SideView::Outline)] {
                                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
                                 let on = self.side == view;
                                 if on {
@@ -4334,6 +4439,7 @@ impl eframe::App for App {
                             SideView::Explorer => self.explorer_ui(ui),
                             SideView::Search => self.search_ui(ui),
                             SideView::Git => self.git_ui(ui, accent),
+                            SideView::Outline => self.outline_ui(ui, accent),
                         }
                     });
                 });

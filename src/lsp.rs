@@ -15,6 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use serde::Deserialize;
+use crate::outline::{SymKind, Symbol};
 use serde_json::{json, Value};
 
 /// Files bigger than this are not sent to language servers.
@@ -548,6 +549,9 @@ pub enum Event {
     PrepareRename { path: PathBuf, at: usize, range: Option<Range>, placeholder: Option<String>, enc: Enc, error: Option<String> },
     /// Answer to [`Lsp::rename`]: edits per file.
     Rename { name: String, changes: Vec<(PathBuf, Vec<TextEdit>)>, enc: Enc },
+    /// Document symbols for the outline. `col` is still in the server's units (see `enc`);
+    /// `key` is the text hash the request was made for.
+    Symbols { path: PathBuf, key: u64, symbols: Vec<Symbol>, enc: Enc },
     Message(String),
 }
 
@@ -559,6 +563,7 @@ enum Req {
     Format { path: PathBuf, hash: u64 },
     PrepareRename { path: PathBuf, at: usize },
     Rename { name: String },
+    Symbols { path: PathBuf, key: u64 },
 }
 
 enum Incoming {
@@ -585,6 +590,7 @@ struct Server {
     has_formatting: bool,
     has_rename: bool,
     has_prepare_rename: bool,
+    has_symbols: bool,
 }
 
 impl Server {
@@ -774,6 +780,7 @@ impl Lsp {
             has_formatting: false,
             has_rename: false,
             has_prepare_rename: false,
+            has_symbols: true,
         };
         let root_uri = path_to_uri(&root);
         let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
@@ -809,6 +816,7 @@ impl Lsp {
                     "definition": { "linkSupport": true },
                     "formatting": { "dynamicRegistration": false },
                     "rename": { "dynamicRegistration": false, "prepareSupport": true },
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true, "symbolKind": { "valueSet": (1..=26).collect::<Vec<u32>>() } },
                     "publishDiagnostics": { "relatedInformation": false }
                 }
             }
@@ -1071,6 +1079,17 @@ impl Lsp {
         true
     }
 
+    /// Ask for a file's symbols (for languages Polyglot has no grammar for). False if the
+    /// file has no server or the server doesn't do symbols.
+    pub fn document_symbols(&mut self, path: &Path, key: u64) -> bool {
+        let Some((sid, s)) = self.doc_server(path) else { return false };
+        if !s.has_symbols {
+            return false;
+        }
+        self.request(sid, "textDocument/documentSymbol", json!({ "textDocument": { "uri": path_to_uri(path) } }), Req::Symbols { path: path.to_path_buf(), key });
+        true
+    }
+
     /// Handle everything the servers sent since the last frame.
     pub fn poll(&mut self) -> Vec<Event> {
         let mut events = vec![];
@@ -1195,6 +1214,10 @@ impl Lsp {
                     Req::Rename { name } => {
                         events.push(Event::Rename { name, changes: parse_workspace_edit(result), enc });
                     }
+                    Req::Symbols { path, key } => {
+                        let symbols = parse_symbols(result);
+                        events.push(Event::Symbols { path, key, symbols, enc });
+                    }
                 }
             }
             _ => {}
@@ -1230,6 +1253,7 @@ impl Lsp {
         s.has_formatting = on(&caps["documentFormattingProvider"]);
         s.has_rename = on(&caps["renameProvider"]);
         s.has_prepare_rename = caps["renameProvider"]["prepareProvider"].as_bool() == Some(true);
+        s.has_symbols = on(&caps["documentSymbolProvider"]);
         s.ready = true;
         let _ = s.out.send(serde_json::to_vec(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} })).unwrap_or_default());
         for m in std::mem::take(&mut s.queue) {
@@ -1386,6 +1410,65 @@ fn hover_text(c: &Value) -> String {
 
 /// Expand an LSP snippet to plain text. Returns the text and the selection to place
 /// (the first tab stop or placeholder, else `$0`, else the end), in chars.
+/// `DocumentSymbol[]` (a tree) or `SymbolInformation[]` (flat, nested here by range)
+/// into the outline's flat list. Columns stay in the server's units.
+pub fn parse_symbols(v: &Value) -> Vec<Symbol> {
+    let Some(list) = v.as_array() else { return vec![] };
+    let mut out = vec![];
+    if list.iter().any(|x| x.get("location").is_some()) {
+        let mut flat: Vec<(Range, Range, String, SymKind)> = list
+            .iter()
+            .filter_map(|x| {
+                let r = range_from_json(&x["location"]["range"])?;
+                Some((r, r, x["name"].as_str()?.to_string(), SymKind::from_lsp(x["kind"].as_u64().unwrap_or(0))))
+            })
+            .collect();
+        flat.sort_by_key(|f| (f.0 .0.line, f.0 .0.character, std::cmp::Reverse(f.0 .1.line)));
+        let mut stack: Vec<usize> = vec![];
+        for (range, sel, name, kind) in flat {
+            while let Some(&top) = stack.last() {
+                let t: &Symbol = &out[top];
+                if t.end_line >= range.1.line as usize && t.start_line <= range.0.line as usize && !(t.start_line == range.0.line as usize && t.end_line == range.1.line as usize) {
+                    break;
+                }
+                stack.pop();
+            }
+            out.push(lsp_symbol(name, kind, range, sel, stack.len() as u16, stack.last().copied()));
+            stack.push(out.len() - 1);
+        }
+    } else {
+        fn add(out: &mut Vec<Symbol>, x: &Value, depth: u16, parent: Option<usize>) {
+            if out.len() >= 20_000 {
+                return;
+            }
+            let (Some(range), Some(name)) = (range_from_json(&x["range"]), x["name"].as_str()) else { return };
+            let sel = range_from_json(&x["selectionRange"]).unwrap_or(range);
+            out.push(lsp_symbol(name.to_string(), SymKind::from_lsp(x["kind"].as_u64().unwrap_or(0)), range, sel, depth, parent));
+            let me = out.len() - 1;
+            for c in x["children"].as_array().into_iter().flatten() {
+                add(out, c, depth + 1, Some(me));
+            }
+        }
+        for x in list {
+            add(&mut out, x, 0, None);
+        }
+    }
+    out
+}
+
+fn lsp_symbol(name: String, kind: SymKind, range: Range, sel: Range, depth: u16, parent: Option<usize>) -> Symbol {
+    Symbol {
+        name: name.split_whitespace().collect::<Vec<_>>().join(" "),
+        kind,
+        depth,
+        parent,
+        start_line: range.0.line as usize,
+        end_line: (range.1.line as usize).max(range.0.line as usize),
+        line: sel.0.line as usize,
+        col: sel.0.character as usize,
+    }
+}
+
 pub fn expand_snippet(s: &str) -> (String, (usize, usize)) {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
@@ -1626,6 +1709,24 @@ pub fn apply_completion(text: &str, item: &CompletionItem, cursor: usize, anchor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_symbols_tree_and_flat() {
+        let r = |l1: u32, l2: u32| json!({ "start": { "line": l1, "character": 2 }, "end": { "line": l2, "character": 0 } });
+        let tree = json!([{ "name": "Mod", "kind": 2, "range": r(0, 9), "selectionRange": r(0, 0),
+            "children": [{ "name": "go", "kind": 12, "range": r(2, 4), "selectionRange": r(2, 2) }] }]);
+        let s = parse_symbols(&tree);
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[1].name.as_str(), s[1].depth, s[1].parent, s[1].kind), ("go", 1, Some(0), SymKind::Function));
+        let flat = json!([
+            { "name": "A", "kind": 5, "location": { "uri": "file:///x", "range": r(0, 5) } },
+            { "name": "m", "kind": 6, "location": { "uri": "file:///x", "range": r(1, 2) } },
+            { "name": "B", "kind": 5, "location": { "uri": "file:///x", "range": r(6, 7) } }
+        ]);
+        let s = parse_symbols(&flat);
+        let got: Vec<(&str, u16)> = s.iter().map(|x| (x.name.as_str(), x.depth)).collect();
+        assert_eq!(got, vec![("A", 0), ("m", 1), ("B", 0)]);
+    }
 
     #[test]
     fn snippets() {

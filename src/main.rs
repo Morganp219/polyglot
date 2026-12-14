@@ -16,6 +16,7 @@ mod forge;
 mod git;
 mod highlight;
 mod syntax_tree;
+mod outline;
 mod icons;
 mod split;
 mod minimap;
