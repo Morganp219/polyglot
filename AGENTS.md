@@ -34,6 +34,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/claude.rs` — Claude Code side panel: runs the user's `claude` CLI in stream-json mode, permission cards, `find_claude()`
 - `src/split.rs` — editor groups (split panes): a tree of rows/columns; tabs point at `App::docs` indices, each group has its own view id per document
 - `src/minimap.rs` — minimap beside the editor (draws only visible lines; line tops come from the editor's own layout)
+- `src/remote.rs` + `src/remote_ui.rs` — remote folders over SSH: paths look like `ssh://host/abs/path`; `remote::fs` picks local or remote by path (use it instead of `std::fs` for anything that may be in the workspace). Runs the user's `ssh` with one shared connection per host; git and the terminal run on the server; LSP and Claude Code stay local-only. `cargo test --release -- --ignored remote` tests against `ssh localhost`
 - `src/lsp.rs` — language server client (servers start lazily per language and project root; `cargo test --release -- --ignored` runs it against installed servers)
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 

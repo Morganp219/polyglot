@@ -803,7 +803,8 @@ impl Lsp {
     /// Keep the server's copy of a document in step. Call every frame for the visible
     /// document; it opens it (starting a server if needed) or sends changes.
     pub fn sync(&mut self, path: &Path, syntax: &str, text: &str, hash: u64, workspace: Option<&Path>) {
-        if text.len() > MAX_LSP_BYTES {
+        // Language servers run locally and can't see files on another machine.
+        if text.len() > MAX_LSP_BYTES || crate::remote::is_remote(path) {
             return;
         }
         let lang = language_id(path, syntax);
