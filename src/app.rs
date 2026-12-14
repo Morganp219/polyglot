@@ -43,6 +43,8 @@ pub struct Settings {
     /// Polyglot's own source checkout, used by "Build a feature".
     pub forge_source: Option<PathBuf>,
     pub show_claude: bool,
+    /// The iOS / Android simulators panel.
+    pub show_devices: bool,
     pub claude_mode: claude::Mode,
     pub claude_path: Option<String>,
     pub minimap: bool,
@@ -63,6 +65,7 @@ impl Default for Settings {
             auto_save: false,
             forge_source: None,
             show_claude: false,
+            show_devices: false,
             claude_mode: claude::Mode::Ask,
             claude_path: None,
             minimap: true,
@@ -188,6 +191,7 @@ enum Cmd {
     ToggleTerminal, NewTerminal, KillTerminal, ClearTerminal,
     ShowGit, GitCommit, GitPull, GitPush, GitRefresh, GitStageAll,
     BuildFeature,
+    ToggleDevices, DevicesStop,
     SplitRight, SplitDown, JoinGroups, FocusNextGroup, FocusGroup1, FocusGroup2, FocusGroup3, MoveToNextGroup, MoveToPrevGroup,
     TriggerSuggest, GotoDefinition, NextProblem, LspServers, LspRestart, ToggleLsp,
 }
@@ -234,6 +238,8 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::ClearTerminal, "Terminal: Clear", None),
     (Cmd::FindInFiles, "Search: Find in Files", sc(CMD_SHIFT, Key::F)),
     (Cmd::BuildFeature, "Polyglot: Build a Feature…", sc(CMD_SHIFT, Key::B)),
+    (Cmd::ToggleDevices, "Devices: Toggle iOS / Android Simulators", sc(CMD_SHIFT, Key::D)),
+    (Cmd::DevicesStop, "Devices: Stop the Running App", None),
     (Cmd::ShowExplorer, "View: Show Explorer", sc(CMD_SHIFT, Key::E)),
     (Cmd::ShowGit, "Git: Show Changes", sc(CMD_SHIFT, Key::G)),
     (Cmd::SaveAs, "File: Save As…", sc(CMD_SHIFT, Key::S)),
@@ -441,6 +447,7 @@ pub struct App {
     pending_cmds: Vec<Cmd>,
     pending_open: Vec<PathBuf>,
     claude: ClaudePanel,
+    devices: crate::devices::Devices,
     term: Terminal,
     git: GitPanel,
     forge: ForgeWindow,
@@ -556,6 +563,7 @@ impl App {
             pending_cmds: vec![],
             pending_open: vec![],
             claude,
+            devices: crate::devices::Devices::default(),
             term: Terminal::default(),
             git: GitPanel::default(),
             forge: ForgeWindow::default(),
@@ -689,6 +697,15 @@ impl App {
         self.set_active(Some(self.docs.len() - 1));
     }
 
+    fn device_actions(&mut self, actions: Vec<crate::devices::Action>) {
+        for a in actions {
+            match a {
+                crate::devices::Action::Hide => self.settings.show_devices = false,
+                crate::devices::Action::Toast(t) => self.notify(t),
+            }
+        }
+    }
+
     fn save(&mut self, i: usize, save_as: bool) -> bool {
         let need_path = save_as || self.docs[i].path.is_none();
         if need_path {
@@ -714,6 +731,7 @@ impl App {
                 d.saved = Saved::of(&d.text);
                 self.git.last = 0.0;
                 self.lsp.saved(&path);
+                self.devices.saved(&path);
                 if need_path {
                     if let Some(ws) = &mut self.ws {
                         ws.refresh();
@@ -1003,6 +1021,10 @@ impl App {
             Cmd::MoveLineDown => self.apply_edit(|t, s| edit_ops::move_lines(t, s, 1), ctx),
             Cmd::DuplicateLine => self.apply_edit(|t, s| Some(edit_ops::duplicate_lines(t, s)), ctx),
             Cmd::DeleteLine => self.apply_edit(|t, s| Some(edit_ops::delete_lines(t, s)), ctx),
+            Cmd::ToggleDevices => {
+                self.settings.show_devices = !self.settings.show_devices;
+            }
+            Cmd::DevicesStop => self.devices.stop_run(),
             Cmd::ToggleClaude => {
                 self.settings.show_claude = !self.settings.show_claude;
                 self.claude.focus_input = self.settings.show_claude;
@@ -3856,6 +3878,10 @@ impl eframe::App for App {
         self.claude.set_folder(self.ws.as_ref().map(|w| w.root.clone()));
         let claude_actions = self.claude.poll();
         self.claude_actions(claude_actions);
+        self.devices.open = self.settings.show_devices;
+        let root = self.ws.as_ref().map(|w| w.root.clone());
+        let dev_actions = self.devices.poll(&ctx, root.as_deref());
+        self.device_actions(dev_actions);
 
         let title = match self.active() {
             Some(i) => format!("{}{} — {} — Polyglot", if self.docs[i].dirty() { "● " } else { "" }, self.docs[i].title, self.ws.as_ref().map(|w| w.name()).unwrap_or_default()),
@@ -3937,6 +3963,7 @@ impl eframe::App for App {
                         ui.separator();
                         item(ui, "Terminal", Cmd::ToggleTerminal);
                         item(ui, "New Terminal", Cmd::NewTerminal);
+                        item(ui, "Simulators", Cmd::ToggleDevices);
                         item(ui, "Git: Commit", Cmd::GitCommit);
                         item(ui, "Git: Pull", Cmd::GitPull);
                         item(ui, "Git: Push", Cmd::GitPush);
@@ -3958,6 +3985,14 @@ impl eframe::App for App {
                     let busy = self.forge.busy();
                     if icons::button(ui, Icon::Sparkle, 30.0, self.forge.open || busy, if busy { "Building a feature…" } else { "Build a feature" }).clicked() {
                         self.pending_cmds.push(Cmd::BuildFeature);
+                    }
+                    let kb = ui.ctx().format_shortcut(&KeyboardShortcut::new(CMD_SHIFT, Key::D));
+                    let r = icons::button(ui, Icon::Phone, 30.0, self.settings.show_devices, &format!("iOS / Android simulators ({kb})"));
+                    if self.devices.busy() && !self.settings.show_devices {
+                        ui.painter().circle_filled(r.rect.right_top() + Vec2::new(-7.0, 7.0), 3.5, accent);
+                    }
+                    if r.clicked() {
+                        self.pending_cmds.push(Cmd::ToggleDevices);
                     }
                     let r = icons::button(ui, Icon::Claude, 30.0, self.settings.show_claude, "Claude Code");
                     if self.claude.busy() && !self.settings.show_claude {
@@ -4043,6 +4078,20 @@ impl eframe::App for App {
                     });
                 });
             self.claude_actions(actions);
+        }
+        // ---- iOS / Android simulators: a floating card on the right
+        if self.settings.show_devices {
+            let mut actions = vec![];
+            egui::Panel::right("devices").default_size(380.0).size_range(300.0..=900.0).resizable(true).show_separator_line(false)
+                .frame(egui::Frame::new().fill(desk).inner_margin(egui::Margin { left: 4, right: 10, top: 4, bottom: 10 }))
+                .show(ui, |ui| {
+                    egui::Frame::new().fill(card).corner_radius(14.0).inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        ui.set_max_width(ui.available_width());
+                        actions = self.devices.ui(ui, accent);
+                    });
+                });
+            self.device_actions(actions);
         }
         // ---- Terminal: a floating card under the editor
         if self.term.open {
