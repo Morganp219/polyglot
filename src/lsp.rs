@@ -466,7 +466,7 @@ pub fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn which(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+pub fn which(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     let names: Vec<String> = if cfg!(windows) { vec![format!("{bin}.exe"), format!("{bin}.cmd"), bin.to_string()] } else { vec![bin.to_string()] };
     for d in dirs {
         for n in &names {

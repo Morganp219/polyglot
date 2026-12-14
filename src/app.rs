@@ -25,6 +25,7 @@ use crate::git::{self, Kind, LineMark};
 use crate::lsp::{self, Lsp};
 use crate::remote::{self, fs as rfs};
 use crate::remote_ui;
+use crate::live_server::{self, LiveServer};
 use crate::workspace::{self, fuzzy, FileHits, SearchJob, SearchOptions, Workspace};
 
 #[path = "forge_ui.rs"]
@@ -229,6 +230,7 @@ enum Cmd {
     FormatDocument, ToggleFormatOnSave, RenameSymbol,
     ShowExtensions, ReloadExtensions, InstallExtensionFolder, InstallExtensionGit, NewExtension, OpenExtensionsFolder,
     GotoSymbol, ShowOutline, ToggleBreadcrumbs,
+    GoLive, StopLive, OpenLiveRoot,
 }
 
 const fn sc(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
@@ -354,6 +356,9 @@ const COMMANDS: &[(Cmd, &str, Option<KeyboardShortcut>)] = &[
     (Cmd::InstallExtensionGit, "Extensions: Install from Git URL…", None),
     (Cmd::NewExtension, "Extensions: Create New Extension…", None),
     (Cmd::OpenExtensionsFolder, "Extensions: Open Extensions Folder", None),
+    (Cmd::GoLive, "Live Server: Open with Live Server", None),
+    (Cmd::OpenLiveRoot, "Live Server: Open Project in Browser", None),
+    (Cmd::StopLive, "Live Server: Stop", None),
 ];
 
 // ------------------------------------------------------------------ overlays
@@ -528,6 +533,8 @@ pub struct App {
     forge: ForgeWindow,
     folding: FoldWorker,
     lsp: Lsp,
+    /// Live Server for the open folder (serves it locally, reloads the browser on save, runs PHP).
+    live: Option<LiveServer>,
     completion: Option<Completion>,
     hover: HoverState,
     /// "Connect to SSH Host…" dialog, also shown while a remote folder connects.
@@ -697,6 +704,7 @@ impl App {
             connect: None,
             formatting: None,
             rename: None,
+            live: None,
         };
         // `polyglot ssh://host/path`: connect in the background, the dialog shows progress.
         if let Some(uri) = start.folder.as_ref().filter(|f| remote::is_remote(f)) {
@@ -735,6 +743,9 @@ impl App {
     fn open_folder(&mut self, dir: PathBuf) {
         let is_remote = remote::is_remote(&dir);
         let dir = if is_remote { dir } else { dir.canonicalize().unwrap_or(dir) };
+        if self.live.as_ref().map(|l| l.root() != dir).unwrap_or(false) {
+            self.live = None;
+        }
         let mut ws = Workspace::open(dir.clone());
         ws.expanded.insert(dir.clone());
         self.ws = Some(ws);
@@ -875,6 +886,9 @@ impl App {
                 self.git.last = 0.0;
                 self.lsp.saved(&path);
                 self.devices.saved(&path);
+                if let Some(live) = &self.live {
+                    live.saved(&path);
+                }
                 if need_path {
                     if let Some(ws) = &mut self.ws {
                         ws.refresh();
@@ -967,6 +981,48 @@ impl App {
             }
         }
         ctx.memory_mut(|m| m.request_focus(b));
+    }
+
+    /// Start the Live Server for the open folder if needed, then open `file` (when it's a page
+    /// inside the folder) or the folder's index in the browser.
+    fn go_live(&mut self, file: Option<PathBuf>) {
+        let Some(root) = self.ws.as_ref().map(|w| w.root.clone()).or_else(|| file.as_ref().and_then(|f| f.parent().map(Path::to_path_buf))) else {
+            self.notify("Open a folder first to use Live Server");
+            return;
+        };
+        if remote::is_remote(&root) {
+            self.notify("Live Server works on local folders only, not over SSH");
+            return;
+        }
+        if self.live.as_ref().map(|l| l.root() != root.canonicalize().unwrap_or(root.clone())).unwrap_or(false) {
+            self.live = None;
+        }
+        if self.live.is_none() {
+            match LiveServer::start(&root) {
+                Ok(l) => self.live = Some(l),
+                Err(e) => {
+                    self.notify(format!("Live Server couldn't start: {e}"));
+                    return;
+                }
+            }
+        }
+        let live = self.live.as_ref().unwrap();
+        let page = file.filter(|f| {
+            let ext = f.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+            matches!(ext.as_str(), "html" | "htm" | "xhtml" | "php" | "svg")
+        });
+        let is_php = page.as_ref().map(|p| p.extension().map(|e| e.eq_ignore_ascii_case("php")).unwrap_or(false)).unwrap_or(false);
+        let url = live.url_for(page.as_deref());
+        let msg = if is_php && live.php_path().is_none() {
+            "PHP isn't installed, so .php pages can't run. Install it (brew install php) and try again.".to_string()
+        } else {
+            format!("Live Server on {}", live.url_for(None))
+        };
+        if let Err(e) = live_server::open_in_browser(&url) {
+            self.notify(format!("{e}. Open {url} yourself."));
+        } else {
+            self.notify(msg);
+        }
     }
 
     fn notify(&mut self, msg: impl Into<String>) {
@@ -1266,6 +1322,16 @@ impl App {
             Cmd::NewFolder => {
                 if let Some(dir) = self.target_dir() {
                     self.modal = Some(Modal::Input { title: "New folder name".into(), value: String::new(), kind: InputKind::NewFolder(dir), focus: true });
+                }
+            }
+            Cmd::GoLive => {
+                let file = self.active().and_then(|i| self.docs[i].path.clone());
+                self.go_live(file);
+            }
+            Cmd::OpenLiveRoot => self.go_live(None),
+            Cmd::StopLive => {
+                if self.live.take().is_some() {
+                    self.notify("Live Server stopped");
                 }
             }
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -2649,6 +2715,7 @@ impl App {
         let mut open = None;
         let mut toggle = None;
         let mut modal = None;
+        let mut live_open: Option<PathBuf> = None;
         ScrollArea::both().auto_shrink(false).id_salt("tree").show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut stack = vec![(root.clone(), 0usize)];
@@ -2735,6 +2802,10 @@ impl App {
                     if ui.button("Copy Path").clicked() {
                         ui.ctx().copy_text(path.display().to_string());
                     }
+                    let page = !is_dir && path.extension().and_then(|e| e.to_str()).map(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "php")).unwrap_or(false);
+                    if page && ui.button("Open with Live Server").clicked() {
+                        live_open = Some(path.clone());
+                    }
                 });
             }
         });
@@ -2745,6 +2816,9 @@ impl App {
         }
         if let Some(m) = modal {
             self.modal = Some(m);
+        }
+        if let Some(p) = live_open {
+            self.go_live(Some(p));
         }
         if let Some(p) = open {
             self.open_file(&p);
@@ -5187,6 +5261,37 @@ impl eframe::App for App {
                         self.pending_cmds.push(Cmd::ShowGit);
                     }
                 }
+                if let Some(live) = &self.live {
+                    let text = format!("Live · {}", live.port());
+                    let font = FontId::proportional(12.0);
+                    let tw = ui.painter().layout_no_wrap(text.clone(), font.clone(), Color32::WHITE).size().x;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 34.0, 24.0), Sense::click());
+                    ui.painter().rect_filled(rect, 12.0, if resp.hovered() { card.lerp_to_gamma(accent, 0.15) } else { card });
+                    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.left_center() + Vec2::new(14.0, 0.0), Vec2::splat(14.0)), Icon::Broadcast, Color32::from_rgb(120, 200, 130));
+                    ui.painter().text(rect.left_center() + Vec2::new(25.0, 0.0), egui::Align2::LEFT_CENTER, text, font, ui.visuals().text_color());
+                    let n = live.clients();
+                    let php = match live.php_path() { Some(p) => format!("PHP: {}", p.display()), None => "PHP: not installed".into() };
+                    let tip = format!("{}\nServing {}\n{php}\n{n} browser tab{} live\nClick to open · right-click for more", live.url_for(None), live.root().display(), if n == 1 { "" } else { "s" });
+                    let resp = resp.on_hover_text(tip);
+                    if resp.clicked() {
+                        self.pending_cmds.push(Cmd::OpenLiveRoot);
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Open in Browser").clicked() {
+                            self.pending_cmds.push(Cmd::OpenLiveRoot);
+                        }
+                        if ui.button("Open Current File").clicked() {
+                            self.pending_cmds.push(Cmd::GoLive);
+                        }
+                        if ui.button("Copy Address").clicked() {
+                            ui.ctx().copy_text(live.url_for(None));
+                        }
+                        ui.separator();
+                        if ui.button("Stop Live Server").clicked() {
+                            self.pending_cmds.push(Cmd::StopLive);
+                        }
+                    });
+                }
                 // Search pill, centered in the window
                 let full = ui.max_rect();
                 let pill_w = (full.width() * 0.42).clamp(220.0, 520.0);
@@ -5243,6 +5348,7 @@ impl eframe::App for App {
                         item(ui, "Zoom In", Cmd::ZoomIn);
                         item(ui, "Zoom Out", Cmd::ZoomOut);
                         ui.separator();
+                        item(ui, "Open with Live Server", Cmd::GoLive);
                         item(ui, "Build a Feature…", Cmd::BuildFeature);
                         item(ui, "All Commands…", Cmd::Palette);
                         item(ui, "Keyboard Shortcuts", Cmd::Shortcuts);
@@ -5250,6 +5356,11 @@ impl eframe::App for App {
                         ui.separator();
                         item(ui, "Quit", Cmd::Quit);
                     });
+                    let live_on = self.live.is_some();
+                    let tip = if live_on { "Stop Live Server" } else { "Go Live: open this folder in the browser, reloading on save (runs PHP too)" };
+                    if icons::button(ui, Icon::Broadcast, 30.0, live_on, tip).clicked() {
+                        self.pending_cmds.push(if live_on { Cmd::StopLive } else { Cmd::GoLive });
+                    }
                     let busy = self.forge.busy();
                     if icons::button(ui, Icon::Sparkle, 30.0, self.forge.open || busy, if busy { "Building a feature…" } else { "Build a feature" }).clicked() {
                         self.pending_cmds.push(Cmd::BuildFeature);
@@ -5475,6 +5586,11 @@ impl eframe::App for App {
         for c in std::mem::take(&mut self.pending_cmds) {
             self.run(c, &ctx);
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Stops PHP's server too, so it doesn't outlive the editor.
+        self.live = None;
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

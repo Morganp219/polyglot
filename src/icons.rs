@@ -31,6 +31,8 @@ pub enum Icon {
     Moon,
     Camera,
     Blocks,
+    /// Live Server: a dot with radio waves on both sides.
+    Broadcast,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
@@ -138,6 +140,20 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
                 p.rect_stroke(Rect::from_min_size(at(x, y), vec2(8.0 * u, 8.0 * u)), 1.5 * u, s, egui::StrokeKind::Middle);
             }
             p.rect_stroke(Rect::from_min_size(at(13.5, 1.5), vec2(8.0 * u, 8.0 * u)), 1.5 * u, s, egui::StrokeKind::Middle);
+        }
+        Icon::Broadcast => {
+            p.circle_filled(c, 2.0 * u, color);
+            for (rad, sweep) in [(5.5_f32, 0.75_f32), (9.5, 0.7)] {
+                for side in [0.0_f32, std::f32::consts::PI] {
+                    let pts: Vec<Pos2> = (0..=10)
+                        .map(|k| {
+                            let a = side - sweep + 2.0 * sweep * k as f32 / 10.0;
+                            c + vec2(a.cos(), a.sin()) * rad * u
+                        })
+                        .collect();
+                    p.add(poly(&pts));
+                }
+            }
         }
         Icon::Terminal => {
             p.rect_stroke(Rect::from_min_max(at(2.5, 4.0), at(21.5, 20.0)), 3.0 * u, s, egui::StrokeKind::Middle);

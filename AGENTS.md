@@ -40,6 +40,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/lsp.rs` — language server client (servers start lazily per language and project root; `cargo test --release -- --ignored` runs it against installed servers)
 - `src/devices.rs` — iOS / Android simulators panel: lists and boots simulators (`xcrun simctl`) and emulators (Android SDK `emulator` + `adb`), polls the device screen into a texture, forwards taps/swipes/typing on Android via `adb shell input`, and builds + runs the open project (Xcode, Gradle, Flutter, React Native, Expo, Capacitor) as a `/bin/sh` script in its own process group. Test without Xcode or an SDK by putting fake `xcrun`/`adb`/`emulator` scripts on PATH / `ANDROID_HOME`
 - `src/extensions.rs` — extensions: folders with an `extension.json` in `~/.config/polyglot/extensions` that add languages, grammars, themes, snippets, language servers and commands (declarative, no code loaded). Panel in the sidebar; format in `docs/extensions.md`, examples in `examples/extensions`
+- `src/live_server.rs` — Live Server: serves the open folder on 127.0.0.1:5500+, injects a reload script into HTML (Server-Sent Events; CSS swaps in place), runs `.php` through the user's `php -S` on a private port and proxies to it
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 
 ## Build, test, run
