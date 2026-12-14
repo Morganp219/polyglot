@@ -35,6 +35,7 @@ Guidance for anyone (people or AI agents) working on Polyglot.
 - `src/split.rs` — editor groups (split panes): a tree of rows/columns; tabs point at `App::docs` indices, each group has its own view id per document
 - `src/minimap.rs` — minimap beside the editor (draws only visible lines; line tops come from the editor's own layout)
 - `src/lsp.rs` — language server client (servers start lazily per language and project root; `cargo test --release -- --ignored` runs it against installed servers)
+- `src/debugger.rs` — Debug Adapter Protocol client (debugpy, lldb-dap / CodeLLDB / GDB, Delve), launch.json, "Debug current file"; `src/debug_ui.rs` — Debug view, console, toolbar pill. `cargo test --release -- --ignored debug_` runs real sessions against installed adapters
 - `examples/polyglot-demo` — a small folder with one file per language for trying things out
 
 ## Build, test, run

@@ -20,6 +20,7 @@ mod split;
 mod minimap;
 mod terminal;
 mod lsp;
+mod debugger;
 mod workspace;
 
 use std::path::PathBuf;

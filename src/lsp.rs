@@ -454,7 +454,7 @@ pub fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn which(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn which(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     let names: Vec<String> = if cfg!(windows) { vec![format!("{bin}.exe"), format!("{bin}.cmd"), bin.to_string()] } else { vec![bin.to_string()] };
     for d in dirs {
         for n in &names {
@@ -1166,7 +1166,7 @@ impl Lsp {
     }
 }
 
-fn read_message(r: &mut impl BufRead) -> Option<Value> {
+pub(crate) fn read_message(r: &mut impl BufRead) -> Option<Value> {
     loop {
         let mut len = None;
         loop {
