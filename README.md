@@ -33,6 +33,14 @@ Polyglot isn't a VS Code lookalike. The whole window takes on the color of the l
 - Polyglot's own grammars live in `assets/syntaxes` and replace bat's version of the same language (Swift so far). `build.rs` bakes them into the binary.
 - Auto save, word wrap, zoom, CRLF preserved on save, settings remembered between runs.
 
+## Download
+
+Every push to `main` builds Polyglot for Windows, macOS and Linux and publishes the downloads on the [Releases page](../../releases/latest) (`.github/workflows/release.yml`):
+
+- **Windows (64-bit):** `polyglot-…-windows-x86_64.zip`. Unzip and run `polyglot.exe`.
+- **macOS (Apple silicon and Intel):** `polyglot-…-macos-universal.dmg`. Drag Polyglot to Applications. The app is not notarized yet, so on first launch right-click it and choose Open.
+- **Linux (x86_64):** `polyglot-…-linux-x86_64.tar.gz`. Extract, then run `./polyglot`, or `./install.sh` to put it in `~/.local/bin` with an app menu entry.
+
 ## Build and run
 
 You need Rust 1.85 or newer ([rustup.rs](https://rustup.rs)).

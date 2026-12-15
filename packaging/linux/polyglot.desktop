@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Polyglot
+Comment=A fast native code editor
+Exec=polyglot %F
+Terminal=false
+Categories=Development;TextEditor;IDE;
+MimeType=text/plain;inode/directory;
+StartupWMClass=polyglot
