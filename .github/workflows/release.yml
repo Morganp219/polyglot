@@ -1,0 +1,145 @@
+# Every push to main builds Polyglot for Windows, macOS and Linux and publishes
+# the downloads as a new GitHub release (newest one is marked "Latest").
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Pushes queue up instead of cancelling each other, so every push gets a release.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          base=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "version=$base-build.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "tag=v$base-build.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04 # older glibc so the binary runs on more distros
+          - name: windows-x86_64
+            os: windows-latest
+          - name: macos-universal
+            os: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ startsWith(matrix.os, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      # ---------- Linux ----------
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Build and package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          dir=polyglot-$VERSION-linux-x86_64
+          mkdir -p dist "$dir"
+          cp target/release/polyglot README.md "$dir/"
+          cp packaging/linux/polyglot.desktop packaging/linux/install.sh "$dir/"
+          chmod +x "$dir/install.sh" "$dir/polyglot"
+          tar czf "dist/$dir.tar.gz" "$dir"
+
+      # ---------- Windows ----------
+      - name: Build and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          $dir = "polyglot-$env:VERSION-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path dist, $dir | Out-Null
+          Copy-Item target/release/polyglot.exe, README.md $dir
+          Compress-Archive -Path $dir -DestinationPath "dist/$dir.zip"
+
+      # ---------- macOS ----------
+      - name: Build and package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          app=Polyglot.app
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          lipo -create -output "$app/Contents/MacOS/polyglot" \
+            target/aarch64-apple-darwin/release/polyglot \
+            target/x86_64-apple-darwin/release/polyglot
+          sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          # Ad-hoc signature: required to run on Apple silicon. Not notarized.
+          codesign --force --deep --sign - "$app"
+          mkdir dmg && mv "$app" dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname Polyglot -srcfolder dmg -ov -format UDZO \
+            "dist/polyglot-$VERSION-macos-universal.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          cd dist && sha256sum * > SHA256SUMS.txt && cd ..
+          cat > notes.md <<NOTES
+          Built automatically from \`${GITHUB_SHA::7}\` on main.
+
+          | Platform | Download |
+          |---|---|
+          | Windows (64-bit) | \`polyglot-*-windows-x86_64.zip\`: unzip and run \`polyglot.exe\` |
+          | macOS (Apple silicon + Intel) | \`polyglot-*-macos-universal.dmg\`: drag Polyglot to Applications. First launch: right-click the app, then Open (the app is not notarized). |
+          | Linux (x86_64) | \`polyglot-*-linux-x86_64.tar.gz\`: extract, then run \`./polyglot\` or \`./install.sh\` |
+
+          ### Changes
+          ${COMMIT_MSG:-Manual run}
+          NOTES
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Polyglot $TAG" \
+            --notes-file notes.md \
+            --latest
